@@ -1,0 +1,4 @@
+- insert:
+    - id: session-link
+      name: '@local/session-link'
+      config: {}
