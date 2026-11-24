@@ -1,4 +1,4 @@
 - insert:
     - id: session-link
-      name: '@local/session-link'
+      name: '@local/dsh-plugin-session-link'
       config: {}

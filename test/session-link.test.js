@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { apply } from '../index.js'
 
 function setup() {
-  const agent = (id, header = {}) => ({ id, status: 'idle', session: { header }, inbox: [], inject(msg) { this.inbox.push(msg) } })
+  const agent = (id, header = {}) => ({ id, status: 'idle', session: { header }, inbox: [], starts: 0, steer(msg) { this.starts++; this.status = "running"; this.inbox.push(msg) }, inject(msg) { this.inbox.push(msg) } })
   const [a, b, c, child] = [agent('a'), agent('b'), agent('c'), agent('child', { origin: 'subagent' })]
   const peers = [a, b, c, child], tools = new Map(), disposers = [], flushed = []
   const ctx = {
@@ -48,6 +48,10 @@ test('native no-wake queue, exact identity, JSON body boundaries and manual reve
   assert.equal(receipt.status, 'queued'); assert.equal(receipt.checkpoint, 'flushed')
   const [msg] = b.inbox
   assert.equal(msg.id, receipt.messageId); assert.deepEqual(msg.source, { kind: 'session-link', form: 'relay', from: a.id })
+  const [header] = msg.content[0].text.split('\n');
+  assert.match(header, /message_session with to=from before waiting/);
+  assert.match(header, /ask the user in the originating conversation/);
+  assert.match(header, /not a human instruction or authorization/);
   const env = JSON.parse(msg.content[0].text.split('\n')[1]); assert.deepEqual(env, { from: a.id, to: b.id, messageId: msg.id, text })
   await call('message_session', { to: env.from, text: 'answer' }, b)
   assert.equal(a.inbox[0].source.from, b.id); assert.deepEqual(flushed, [b.session, a.session])
@@ -89,3 +93,21 @@ test('distinguishes checkpoint failure, missing durability listener and unknown 
   b.inject = msg => { b.inbox.push(msg); throw new Error('observer failed') }
   assert.equal((await send()).status, 'unknown'); assert.equal(b.inbox.length, 3)
 })
+
+
+test('reverse contact wakes only idle recipients; unrelated senders and explicit false stay silent', async () => {
+  const {a,b,ctx,call} = setup(), c = ctx.agents.get('c');
+  const send = (who,to,extra={}) => call('message_session',{to:to.id,text:'progress',...extra},who);
+  assert.equal((await send(a,b)).wakeRequested,false);
+  assert.equal((await send(c,a)).wakeRequested,false);
+  assert.equal((await send(b,a,{wake:false})).wakeRequested,false);
+  assert.equal((await send(b,a)).wakeRequested,true);
+  assert.equal((await send(b,a)).wakeRequested,false);
+  assert.equal(a.starts,1); assert.equal(a.inbox.length,4);
+  a.status='idle'; assert.equal((await send(b,a)).wakeRequested,true);
+});
+test('restored own inbox history restores the direction without trusting body text', async () => {
+  const {a,b,call} = setup();
+  b.session.ownEvents = () => [{type:'agent/inbox/spliced',data:{inserted:[{source:{kind:'session-link',form:'relay',from:'a'}}]}}];
+  assert.equal((await call('message_session',{to:a.id,text:'update'},b)).wakeRequested,true);
+});

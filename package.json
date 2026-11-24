@@ -1,5 +1,5 @@
 {
-  "name": "@local/session-link",
+  "name": "@local/dsh-plugin-session-link",
   "version": "0.1.0",
   "private": true,
   "type": "module",

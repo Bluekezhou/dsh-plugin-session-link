@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "会话互联",
+    "title": "DSH 会话互联",
     "description": "让同一 Host 上的主会话互发文本。请助手用 list_sessions 找到目标 ID，再用 message_session 发送消息。默认只投递；明确要求唤醒时可启动对方处理，成功不代表已读；对方可在下一轮用来源 ID 回信。"
   }
 }

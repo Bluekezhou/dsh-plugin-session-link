@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Session link",
+    "title": "DSH Session link",
     "description": "Exchange text between main sessions on the same Host. Ask the assistant to find the target ID with list_sessions, then send a message with message_session. Messages are queued by default. Request a wake to start processing in an idle session; this does not confirm reading. They can reply on their next turn using the sender’s ID."
   }
 }
