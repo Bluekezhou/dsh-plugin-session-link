@@ -173,25 +173,36 @@ export function install(ctx, { manage }) {
 
   registerManaged({
     name: 'create_session',
-    description: 'Create a new independent main session and start it on a task. Use only when the user asks for a separate session or parallel conversation; prefer subagents for work whose result returns here. The new session inherits this session\'s agent preset and, unless cwd is given, its workspace. It reports back with message_session; reply to it with message_session using the returned sessionId. Session management starts switched off in the new session.',
+    description: 'Create a new independent main session and start it on a task. Use only when the user asks for a separate session or parallel conversation; prefer subagents for work whose result returns here. The new session inherits this session\'s agent preset, current provider, model, reasoning effort and workspace. Override individual settings only when requested. It reports back with message_session; reply to it with message_session using the returned sessionId. Session management starts switched off in the new session.',
     parameters: object({
       task: { ...str, description: 'Complete, self-contained opening task for the new session; it does not see this conversation. Up to 16,384 UTF-16 code units.' },
       title: { ...str, description: 'Short session title, at most 120 characters, in the user\'s language.' },
       cwd: { ...str, description: 'Absolute project directory; omission uses this session\'s workspace.' },
+      provider: { ...str, description: 'Optional provider ID; defaults to the current session provider.' },
+      model: { ...str, description: 'Optional model ID; defaults to the current session model.' },
+      reasoning_effort: { type: ['string', 'null'], description: 'Inherits the current effort even when changing models. Use null for the target model default.' },
     }, ['task', 'title']),
     output: output(object({ status: str, sessionId: str, title: str, checkpoint: str, note: str }, ['status', 'sessionId'])),
     async execute(args, exec) {
       const creator = managed(exec)
       const { task, title, cwd } = args
-      if (Object.keys(args).some(k => !['task', 'title', 'cwd'].includes(k)) || typeof task !== 'string' || !task.trim() || task.length > 16384) throw new Error('Expected nonblank task of at most 16,384 code units.')
+      if (Object.keys(args).some(k => !['task', 'title', 'cwd', 'provider', 'model', 'reasoning_effort'].includes(k)) || typeof task !== 'string' || !task.trim() || task.length > 16384) throw new Error('Expected nonblank task of at most 16,384 code units.')
       if (typeof title !== 'string' || !title.trim() || title.trim().length > 120) throw new Error('title must be nonblank and at most 120 characters.')
       if (cwd !== undefined && (typeof cwd !== 'string' || !cwd.startsWith('/'))) throw new Error('cwd must be an absolute path.')
       if (depthOf(creator) + 1 > MAX_SPAWN_DEPTH) throw new Error(`Created sessions may nest at most ${MAX_SPAWN_DEPTH} levels; ask the user to start this one.`)
-      const now = Date.now()
-      while (recentSpawns.length && now - recentSpawns[0] > SPAWN_WINDOW_MS) recentSpawns.shift()
-      if (recentSpawns.length >= SPAWN_PER_WINDOW) throw new Error(`At most ${SPAWN_PER_WINDOW} sessions can be created per ${SPAWN_WINDOW_MS / 60_000} minutes; try later.`)
       const controller = ctx.get?.('sessionController')
       if (!controller) throw new Error('This DSH host cannot create sessions (no session controller).')
+
+      const current = creator.model.current()
+      const provider = args.provider === undefined ? current?.provider : args.provider
+      const model = args.model === undefined ? current?.model : args.model
+      const reasoningEffort = args.reasoning_effort === undefined ? current?.reasoningEffort : args.reasoning_effort
+      for (const [key, value] of Object.entries({ provider, model, reasoning_effort: reasoningEffort })) {
+        if (key === 'reasoning_effort' && value == null) continue
+        if (typeof value !== 'string' || !value.trim()) throw new Error(`Expected a nonblank ${key} ID.`)
+      }
+      const selection = { provider, model, ...(reasoningEffort == null ? {} : { reasoningEffort }) }
+      await ctx.llm.resolveCallConfig(selection, exec.signal)
 
       let location
       if (cwd !== undefined) {
@@ -204,12 +215,21 @@ export function install(ctx, { manage }) {
       }
       const preset = ctx.get?.('agentPresets')?.presetForSession?.(creator.session)
       exec.signal.throwIfAborted()
+      const now = Date.now()
+      while (recentSpawns.length && now - recentSpawns[0] > SPAWN_WINDOW_MS) recentSpawns.shift()
+      if (recentSpawns.length >= SPAWN_PER_WINDOW) throw new Error(`At most ${SPAWN_PER_WINDOW} sessions can be created per ${SPAWN_WINDOW_MS / 60_000} minutes; try later.`)
       recentSpawns.push(now)
       const { sessionId } = await controller.create({ ...location, ...(preset ? { agentPreset: preset } : {}) })
       spawnedBy.set(sessionId, creator.id)
       const resolved = await controller.resolveAgent(sessionId)
       if ('error' in resolved) return { status: 'created', sessionId, note: `Session created but could not be started: ${resolved.error?.message ?? 'unknown error'}. Do not create it again.` }
       const target = resolved.agent
+      // controller.selectModel also writes the profile default. Only change this session.
+      try {
+        target.model.select(selection)
+      } catch {
+        return { status: 'created', sessionId, note: 'Session created but model selection failed. Task not sent. Do not create it again.' }
+      }
       const name = title.trim()
       try { ctx.sessionTitle.rename(target.session, name) } catch {}
       const messageId = randomUUID()
@@ -301,7 +321,7 @@ export function install(ctx, { manage }) {
 
 /** Host service: the tools plus the owner-only Remote API behind the per-session switch. */
 export default class SessionLink extends TypertRemoteService {
-  static inject = ['tools', 'agents', 'sessions', 'sessionTitle', 'workspaceRegistry', 'profileContext', 'typertGateway']
+  static inject = ['llm', 'tools', 'agents', 'sessions', 'sessionTitle', 'workspaceRegistry', 'profileContext', 'typertGateway']
   constructor(ctx) {
     super(ctx, 'sessionLink')
     this.manage = createManageStore(join(ctx.profileContext.dir, 'session-link'))

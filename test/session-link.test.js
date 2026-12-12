@@ -118,7 +118,20 @@ test('restored own inbox history restores the direction without trusting body te
 });
 
 function managed({ on = ['a'], approval = 'allowed-once' } = {}) {
-  const agent = (id, header = {}) => ({ id, status: 'idle', session: { id, header, events: [], ownEvents() { return this.events } }, inbox: [], steer(msg) { this.inbox.push(msg); this.session.events.push({ type: 'agent/inbox/spliced', data: { inserted: [msg] } }) }, inject(msg) { this.inbox.push(msg) } })
+  const agent = (id, header = {}) => ({
+    id, status: 'idle', session: { id, header, events: [], ownEvents() { return this.events } }, inbox: [],
+    model: {
+      selection: id === 'a' ? { provider: 'p', model: 'm', reasoningEffort: 'high' } : undefined,
+      current() { return this.selection },
+      select(value) { this.selection = value },
+    },
+    steer(msg) {
+      this.firstModel ??= this.model.current()
+      this.inbox.push(msg)
+      this.session.events.push({ type: 'agent/inbox/spliced', data: { inserted: [msg] } })
+    },
+    inject(msg) { this.inbox.push(msg) },
+  })
   const a = agent('a', { cwd: '/w' }), b = agent('b'), child = agent('child', { origin: 'subagent' })
   const peers = [a, b, child], tools = new Map(), titles = new Map(), archived = [], asks = [], created = []
   let n = 0
@@ -135,6 +148,7 @@ function managed({ on = ['a'], approval = 'allowed-once' } = {}) {
   const ctx = {
     effect(fn) { fn() },
     get: name => services[name],
+    llm: { async resolveCallConfig(selection) { return selection } },
     tools: { register(def, options) { tools.set(def.name, { ...def, ...options }); return () => tools.delete(def.name) } },
     workspaceRegistry: { archivedSessionIds: archived, list: () => [{ id: 'ws1', path: '/w', sessionIds: ['a'] }], async resolveByPath(p) { return p === '/w' ? { id: 'ws1' } : undefined }, async archiveSession(id, opts) { archived.push(id); this.lastOpts = opts }, async unarchiveSession(id) { archived.splice(archived.indexOf(id), 1) } },
     agents: { get: id => peers.find(p => p.id === id), list: () => peers },
@@ -170,6 +184,44 @@ test('create_session starts a titled session in the caller workspace and preset,
   assert.equal((await m.call('message_session', { to: 'a', text: 'done' }, s)).wakeRequested, true)
   await m.call('create_session', { task: 'x', title: 'y', cwd: '/elsewhere' })
   assert.deepEqual(m.created[1], { cwd: '/elsewhere', agentPreset: 'dispatcher' })
+})
+
+test('create_session snapshots the caller model before delivery and overrides fields independently', async () => {
+  const m = managed()
+  const original = { ...m.a.model.current() }
+  for (const [args, expected] of [
+    [{}, original],
+    [{ provider: 'other' }, { ...original, provider: 'other' }],
+    [{ model: 'next' }, { ...original, model: 'next' }],
+    [{ reasoning_effort: 'low' }, { ...original, reasoningEffort: 'low' }],
+    [{ provider: 'q', model: 'n', reasoning_effort: null }, { provider: 'q', model: 'n' }],
+  ]) {
+    const r = await m.call('create_session', { task: 'x', title: 'y', ...args })
+    const target = m.ctx.agents.get(r.sessionId)
+    assert.deepEqual(target.firstModel, expected)
+    assert.notEqual(target.firstModel, m.a.model.current())
+    target.model.select({ provider: 'another', model: 'another' })
+    assert.deepEqual(m.a.model.current(), original)
+  }
+})
+
+test('create_session rejects invalid routes before creation and never launches with the wrong model', async () => {
+  const m = managed()
+  const spawn = args => m.call('create_session', { task: 'x', title: 'y', ...args })
+  for (const args of [{ provider: null }, { model: ' ' }, { reasoning_effort: 1 }]) await assert.rejects(spawn(args), /nonblank/)
+  m.ctx.llm.resolveCallConfig = async selection => {
+    if (selection.model === 'bad') throw new Error('unsupported effort')
+  }
+  await assert.rejects(spawn({ model: 'bad' }), /unsupported effort/)
+  assert.equal(m.created.length, 0)
+  m.ctx.get('sessionController').resolveAgent = async id => {
+    const agent = m.ctx.agents.get(id)
+    agent.model.select = () => { throw new Error('failed') }
+    return { agent }
+  }
+  const r = await spawn({})
+  assert.equal(r.status, 'created')
+  assert.equal(m.ctx.agents.get(r.sessionId).inbox.length, 0)
 })
 
 test('create_session validates input and bounds nesting and rate', async () => {
