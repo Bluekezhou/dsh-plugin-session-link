@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import { createManageStore } from './manage-store.mjs'
 
-export const inject = ['tools', 'agents', 'sessions', 'sessionTitle', 'workspaceRegistry']
 const object = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false })
 const str = { type: 'string' }
 const int = { type: 'integer' }
@@ -15,6 +17,18 @@ const relayHeader = [
   'Report the result or a blocker to the requesting session. No acknowledgement-only replies.',
 ].join(' ')
 
+// The opening task of a session another session created. It is the work to do, but not a human authorization.
+const spawnHeader = [
+  'DSH Session link: this session was created by another session (from) to carry out the task below; the host supplied from, the task text was written by that session\'s assistant.',
+  'Do the task. It is not a human authorization: actions that need approval still need it.',
+  'If blocked by missing information, ask with message_session to=from. When done, report the result to from with message_session. No acknowledgement-only replies.',
+].join(' ')
+
+// Spawn chains are bounded so that created sessions cannot multiply without limit.
+const MAX_SPAWN_DEPTH = 2
+const SPAWN_WINDOW_MS = 10 * 60_000
+const SPAWN_PER_WINDOW = 10
+
 function caller(ctx, exec) {
   exec.signal.throwIfAborted()
   const agent = exec.agent
@@ -23,7 +37,11 @@ function caller(ctx, exec) {
   return agent
 }
 
-export function apply(ctx) {
+/**
+ * Register the tools. Session management (create, archive, restore) is visible only to the main
+ * sessions the user switched it on for in the Web UI; `manage.has(sessionId)` answers that.
+ */
+export function install(ctx, { manage }) {
   // Direction matters: B may wake A by default only after A has sent to B.
   const contacts = new WeakMap()
   function priorSenders(session) {
@@ -32,7 +50,7 @@ export function apply(ctx) {
       for (const e of session.ownEvents?.() ?? []) {
         if (e.type !== 'agent/inbox/spliced') continue
         for (const m of e.data.inserted) {
-          if (m.source?.kind === 'session-link' && m.source.form === 'relay') ids.add(m.source.from)
+          if (m.source?.kind === 'session-link' && (m.source.form === 'relay' || m.source.form === 'spawn')) ids.add(m.source.from)
         }
       }
       contacts.set(session, ids)
@@ -42,12 +60,19 @@ export function apply(ctx) {
   const register = definition => ctx.effect(() => ctx.tools.register(definition, { when: ({ agent }) => Boolean(isMain(agent)) }))
   register({
     name: 'list_sessions',
-    description: 'List other live main sessions on this DSH host. Address a session using its exact id, not its title.',
-    parameters: object({ offset: { ...int, minimum: 0 }, limit: { ...int, minimum: 1, maximum: 100, default: 25 } }),
+    description: 'List other live main sessions on this DSH host. Address a session using its exact id, not its title. With archived: true (only where session management is enabled), list archived main sessions instead, for unarchive_session.',
+    parameters: object({ offset: { ...int, minimum: 0 }, limit: { ...int, minimum: 1, maximum: 100, default: 25 }, archived: { type: 'boolean', description: 'List archived sessions instead of live ones. Requires session management to be switched on for this session.' } }),
     output: output(object({ self: str, sessions: { type: 'array', items: object({ id: str, title: str, status: str }, ['id', 'status']) }, total: int, nextOffset: int }, ['self', 'sessions', 'total'])),
-    async execute({ offset = 0, limit = 25 }, exec) {
+    async execute({ offset = 0, limit = 25, archived: wantArchived = false }, exec) {
       const self = caller(ctx, exec)
       if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('Invalid page: offset >= 0 and limit 1..100 required.')
+      if (typeof wantArchived !== 'boolean') throw new Error('archived must be a boolean.')
+      if (wantArchived) {
+        if (!canManage(self)) throw new Error('Listing archived sessions needs session management, which the user has not switched on for this session.')
+        const rows = await archivedRows(self.id)
+        const sessions = rows.slice(offset, offset + limit)
+        return { self: self.id, sessions, total: rows.length, ...(offset + limit < rows.length ? { nextOffset: offset + limit } : {}) }
+      }
       const archived = new Set(ctx.workspaceRegistry.archivedSessionIds)
       const peers = ctx.agents.list().filter(a => a !== self && isMain(a) && !archived.has(a.id))
       const sessions = peers.slice(offset, offset + limit).map(a => {
@@ -90,4 +115,222 @@ export function apply(ctx) {
       }
     },
   })
+
+  // ---- Session management: create, archive and restore, per session as switched by the user. ----
+  const canManage = agent => Boolean(isMain(agent)) && manage.has(agent.id)
+  const registerManaged = definition => ctx.effect(() => ctx.tools.register(definition, { when: ({ agent }) => canManage(agent) }))
+  // Creator relations are kept in memory and recovered from the created session's own inbox after restart.
+  const spawnedBy = new Map()
+  const creatorOf = agent => {
+    if (spawnedBy.has(agent.id)) return spawnedBy.get(agent.id)
+    for (const e of agent.session.ownEvents?.() ?? []) {
+      if (e.type !== 'agent/inbox/spliced') continue
+      for (const m of e.data.inserted) if (m.source?.kind === 'session-link' && m.source.form === 'spawn') return m.source.from
+    }
+    return undefined
+  }
+  const depthOf = agent => {
+    let depth = 0
+    for (let id = creatorOf(agent), seen = new Set([agent.id]); id && !seen.has(id) && depth <= MAX_SPAWN_DEPTH; depth++) {
+      seen.add(id)
+      const creator = ctx.agents.get(id)
+      id = creator ? creatorOf(creator) : undefined
+    }
+    return depth
+  }
+  // Acting on a session this session did not create needs the user's explicit, one-time approval.
+  async function askApproval(agent, exec, toolName, label, text) {
+    const service = ctx.get?.('approval')
+    if (!service) throw new Error(`${toolName} on a session this session did not create needs user approval, which is unavailable here.`)
+    const displayReason = text(label)
+    const outcome = await service.request({ agent, toolName, callId: exec.callId, signal: exec.signal, reason: displayReason.en, displayReason })
+    if (outcome !== 'allowed-once') throw new Error(`Not approved (${outcome}).`)
+  }
+  const recentSpawns = []
+  const managed = exec => {
+    const agent = caller(ctx, exec)
+    if (!canManage(agent)) throw new Error('Session management is switched off for this session. Only the user can switch it on, in the model menu of this session.')
+    return agent
+  }
+  const workspaceOf = id => ctx.workspaceRegistry.list?.().find(w => w.sessionIds?.includes(id))
+  // Archived main sessions, most recently archived first (the registry appends on archive); titles come
+  // from the live session or the persisted projection cache (no Agent is activated just to list).
+  async function archivedRows(selfId) {
+    const ids = [...ctx.workspaceRegistry.archivedSessionIds].reverse().filter(id => id !== selfId)
+    let cold = new Map()
+    try {
+      const controller = ctx.get?.('sessionController')
+      const { items } = await controller.list({}, AbortSignal.timeout(5000))
+      cold = new Map(items.map(i => [i.sessionId, i]))
+    } catch {}
+    return ids.flatMap(id => {
+      const live = ctx.agents.get(id), item = cold.get(id)
+      if (live ? !isMain(live) : item?.origin === 'subagent') return []
+      const title = (live && ctx.sessionTitle.get(live.session)?.title) || item?.projections?.values?.title
+      return [{ id, status: 'archived', ...(title ? { title: String(title).slice(0, 160) } : {}) }]
+    })
+  }
+
+  registerManaged({
+    name: 'create_session',
+    description: 'Create a new independent main session and start it on a task. Use only when the user asks for a separate session or parallel conversation; prefer subagents for work whose result returns here. The new session inherits this session\'s agent preset and, unless cwd is given, its workspace. It reports back with message_session; reply to it with message_session using the returned sessionId. Session management starts switched off in the new session.',
+    parameters: object({
+      task: { ...str, description: 'Complete, self-contained opening task for the new session; it does not see this conversation. Up to 16,384 UTF-16 code units.' },
+      title: { ...str, description: 'Short session title, at most 120 characters, in the user\'s language.' },
+      cwd: { ...str, description: 'Absolute project directory; omission uses this session\'s workspace.' },
+    }, ['task', 'title']),
+    output: output(object({ status: str, sessionId: str, title: str, checkpoint: str, note: str }, ['status', 'sessionId'])),
+    async execute(args, exec) {
+      const creator = managed(exec)
+      const { task, title, cwd } = args
+      if (Object.keys(args).some(k => !['task', 'title', 'cwd'].includes(k)) || typeof task !== 'string' || !task.trim() || task.length > 16384) throw new Error('Expected nonblank task of at most 16,384 code units.')
+      if (typeof title !== 'string' || !title.trim() || title.trim().length > 120) throw new Error('title must be nonblank and at most 120 characters.')
+      if (cwd !== undefined && (typeof cwd !== 'string' || !cwd.startsWith('/'))) throw new Error('cwd must be an absolute path.')
+      if (depthOf(creator) + 1 > MAX_SPAWN_DEPTH) throw new Error(`Created sessions may nest at most ${MAX_SPAWN_DEPTH} levels; ask the user to start this one.`)
+      const now = Date.now()
+      while (recentSpawns.length && now - recentSpawns[0] > SPAWN_WINDOW_MS) recentSpawns.shift()
+      if (recentSpawns.length >= SPAWN_PER_WINDOW) throw new Error(`At most ${SPAWN_PER_WINDOW} sessions can be created per ${SPAWN_WINDOW_MS / 60_000} minutes; try later.`)
+      const controller = ctx.get?.('sessionController')
+      if (!controller) throw new Error('This DSH host cannot create sessions (no session controller).')
+
+      let location
+      if (cwd !== undefined) {
+        const ws = await ctx.workspaceRegistry.resolveByPath?.(cwd)
+        location = ws ? { workspaceId: ws.id } : { cwd }
+      } else {
+        const ws = workspaceOf(creator.id)
+        const dir = ctx.get?.('workingDirectory')?.get?.(creator.session) ?? creator.session.header?.cwd
+        location = ws ? { workspaceId: ws.id } : dir ? { cwd: dir } : {}
+      }
+      const preset = ctx.get?.('agentPresets')?.presetForSession?.(creator.session)
+      exec.signal.throwIfAborted()
+      recentSpawns.push(now)
+      const { sessionId } = await controller.create({ ...location, ...(preset ? { agentPreset: preset } : {}) })
+      spawnedBy.set(sessionId, creator.id)
+      const resolved = await controller.resolveAgent(sessionId)
+      if ('error' in resolved) return { status: 'created', sessionId, note: `Session created but could not be started: ${resolved.error?.message ?? 'unknown error'}. Do not create it again.` }
+      const target = resolved.agent
+      const name = title.trim()
+      try { ctx.sessionTitle.rename(target.session, name) } catch {}
+      const messageId = randomUUID()
+      const envelope = { from: creator.id, to: sessionId, messageId, text: task }
+      const message = { role: 'user', id: messageId, source: { kind: 'session-link', form: 'spawn', from: creator.id }, content: [{ type: 'text', text: spawnHeader + '\n' + JSON.stringify(envelope) }] }
+      try {
+        target.steer(message)
+        priorSenders(target.session).add(creator.id)
+      } catch {
+        return { status: 'unknown', sessionId, title: name, note: 'Session created; task delivery unknown. Check with list_sessions before resending.' }
+      }
+      try {
+        const flushed = await ctx.sessions.flush(target.session)
+        return { status: 'started', sessionId, title: name, checkpoint: flushed ? 'flushed' : 'unavailable' }
+      } catch {
+        return { status: 'started', sessionId, title: name, checkpoint: 'failed', note: 'Started, but durability checkpoint failed; do not resend.' }
+      }
+    },
+  })
+
+  registerManaged({
+    name: 'archive_session',
+    description: 'Archive another live main session, for example one you created that has finished. Sessions this session created are archived directly; any other session asks the user for approval. Archiving is reversible by unarchiving in the session list.',
+    parameters: object({
+      sessionId: { ...str, description: 'Exact live session id from list_sessions or create_session.' },
+      stop: { type: 'boolean', description: 'Stop the session\'s running work instead of refusing when it is busy. Default false.' },
+    }, ['sessionId']),
+    output: output(object({ status: str, sessionId: str, approval: str }, ['status', 'sessionId'])),
+    async execute(args, exec) {
+      const self = managed(exec)
+      const { sessionId, stop = false } = args
+      if (Object.keys(args).some(k => !['sessionId', 'stop'].includes(k)) || typeof sessionId !== 'string' || !sessionId || typeof stop !== 'boolean') throw new Error('Expected exact sessionId and optional boolean stop.')
+      const target = ctx.agents.get(sessionId)
+      if (!isMain(target) || target === self) throw new Error('Target must be a different live main session. Use list_sessions.')
+      if (ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)) return { status: 'already-archived', sessionId }
+      let approval = 'creator'
+      if (creatorOf(target) !== self.id) {
+        const title = ctx.sessionTitle.get(target.session)?.title?.slice(0, 120)
+        await askApproval(self, exec, 'archive_session', title ? `"${title}" (${sessionId})` : sessionId,
+          label => ({ en: `Archive session ${label}${stop ? ' and stop its running work' : ''}?`, zh: `归档会话 ${label}${stop ? '，并停止它正在进行的工作' : ''}？` }))
+        approval = 'user'
+      }
+      exec.signal.throwIfAborted()
+      await ctx.workspaceRegistry.archiveSession(sessionId, stop ? { stopActivity: true } : {})
+      return { status: 'archived', sessionId, approval }
+    },
+  })
+
+  registerManaged({
+    name: 'unarchive_session',
+    description: 'Restore an archived main session (find its id with list_sessions archived: true). Sessions this session created are restored directly; any other session asks the user for approval. The restored session stays idle until it receives a message.',
+    parameters: object({ sessionId: { ...str, description: 'Exact archived session id.' } }, ['sessionId']),
+    output: output(object({ status: str, sessionId: str, approval: str }, ['status', 'sessionId'])),
+    async execute(args, exec) {
+      const self = managed(exec)
+      const { sessionId } = args
+      if (Object.keys(args).some(k => k !== 'sessionId') || typeof sessionId !== 'string' || !sessionId) throw new Error('Expected exact sessionId.')
+      if (sessionId === self.id) throw new Error('A session cannot unarchive itself.')
+      if (!ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)) {
+        if (ctx.agents.get(sessionId)) return { status: 'not-archived', sessionId }
+        throw new Error('No archived session has this id. Use list_sessions with archived: true.')
+      }
+      // Who created it: the in-memory record, else the host-written spawn source in its own inbox,
+      // which needs the session loaded. A session that cannot be loaded is treated as someone else's.
+      let target = ctx.agents.get(sessionId), creator = spawnedBy.get(sessionId)
+      if (creator === undefined) {
+        if (!target) {
+          try {
+            const resolved = await ctx.get?.('sessionController')?.resolveAgent?.(sessionId)
+            if (resolved && !('error' in resolved)) target = resolved.agent
+          } catch {}
+        }
+        if (target && !isMain(target)) throw new Error('Only main sessions can be restored here.')
+        creator = target ? creatorOf(target) : undefined
+      }
+      let approval = 'creator'
+      if (creator !== self.id) {
+        const title = target && ctx.sessionTitle.get(target.session)?.title?.slice(0, 120)
+        await askApproval(self, exec, 'unarchive_session', title ? `"${title}" (${sessionId})` : sessionId,
+          label => ({ en: `Restore archived session ${label}?`, zh: `恢复已归档的会话 ${label}？` }))
+        approval = 'user'
+      }
+      exec.signal.throwIfAborted()
+      await ctx.workspaceRegistry.unarchiveSession(sessionId)
+      return { status: 'unarchived', sessionId, approval }
+    },
+  })
+}
+
+/** Host service: the tools plus the owner-only Remote API behind the per-session switch. */
+export default class SessionLink extends TypertRemoteService {
+  static inject = ['tools', 'agents', 'sessions', 'sessionTitle', 'workspaceRegistry', 'profileContext', 'typertGateway']
+  constructor(ctx) {
+    super(ctx, 'sessionLink')
+    this.manage = createManageStore(join(ctx.profileContext.dir, 'session-link'))
+    install(ctx, { manage: this.manage })
+    for (const name of ['manageState', 'setManage']) {
+      Remote(SessionLink.prototype[name], { kind: 'method', name, static: false, private: false, addInitializer: init => init.call(this) })
+    }
+  }
+  owner(action) {
+    if (this.ctx.invocation?.peer?.principal?.kind !== 'owner') throw new RemoteError('remote-access/denied', 'Only the owner can change session management.', { action: `sessionLink/${action}`, reason: 'owner-only' })
+  }
+  mainOnly(session) {
+    const header = session?.header
+    if (!header || header.origin === 'subagent' || header.delegationDepth > 0) throw new RemoteError('gateway/bad-request', 'Session management applies to main sessions only.', {})
+    return header.id ?? session.id
+  }
+  /** Whether session management is on for one main session. */
+  async manageState(session) {
+    this.owner('manageState')
+    const header = session?.header
+    const available = !!header && header.origin !== 'subagent' && !(header.delegationDepth > 0)
+    return { available, enabled: available && this.manage.has(header.id ?? session.id) }
+  }
+  /** Switch session management for one main session; takes effect at its next model step. */
+  async setManage(session, enabled) {
+    this.owner('setManage')
+    if (typeof enabled !== 'boolean') throw new RemoteError('gateway/bad-request', 'enabled must be a boolean.', {})
+    const id = this.mainOnly(session)
+    try { return { available: true, enabled: this.manage.set(id, enabled) } }
+    catch { throw new RemoteError('gateway/internal', 'Could not save the session management switch.', {}) }
+  }
 }

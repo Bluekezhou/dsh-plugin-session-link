@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "DSH Session link",
-    "description": "Exchange text between main sessions on the same Host. Ask the assistant to find the target ID with list_sessions, then send a message with message_session. Messages are queued by default. Request a wake to start processing in an idle session; this does not confirm reading. They can reply on their next turn using the sender’s ID."
+    "description": "Exchange text between main sessions on the same Host with list_sessions and message_session. Messages are queued by default; a wake starts an idle session but does not confirm reading. Switch on Session management in one session’s model menu to let its assistant also create a session with an opening task (create_session) and archive or restore sessions (archive_session / unarchive_session): its own creations directly, others only after your approval. The switch applies to that session only."
   }
 }

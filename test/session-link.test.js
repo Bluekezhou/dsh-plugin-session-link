@@ -1,6 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { apply } from '../index.js'
+import { install } from '../index.js'
+import SessionLink from '../index.js'
+import { createManageStore } from '../manage-store.mjs'
+import { mkdtempSync, rmSync, readFileSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 function setup() {
   const agent = (id, header = {}) => ({ id, status: 'idle', session: { header }, inbox: [], starts: 0, steer(msg) { this.starts++; this.status = "running"; this.inbox.push(msg) }, inject(msg) { this.inbox.push(msg) } })
@@ -14,7 +19,7 @@ function setup() {
     sessions: { async flush(s) { flushed.push(s); return true } },
     sessionTitle: { get: session => session === b.session ? { title: 'Build' } : undefined },
   }
-  apply(ctx)
+  install(ctx, { manage: { has: () => false } })
   const call = (name, args, agent = a, signal = new AbortController().signal) => tools.get(name).execute(args, { agent, signal })
   return { a, b, child, ctx, call, tools, disposers, flushed }
 }
@@ -111,3 +116,136 @@ test('restored own inbox history restores the direction without trusting body te
   b.session.ownEvents = () => [{type:'agent/inbox/spliced',data:{inserted:[{source:{kind:'session-link',form:'relay',from:'a'}}]}}];
   assert.equal((await call('message_session',{to:a.id,text:'update'},b)).wakeRequested,true);
 });
+
+function managed({ on = ['a'], approval = 'allowed-once' } = {}) {
+  const agent = (id, header = {}) => ({ id, status: 'idle', session: { id, header, events: [], ownEvents() { return this.events } }, inbox: [], steer(msg) { this.inbox.push(msg); this.session.events.push({ type: 'agent/inbox/spliced', data: { inserted: [msg] } }) }, inject(msg) { this.inbox.push(msg) } })
+  const a = agent('a', { cwd: '/w' }), b = agent('b'), child = agent('child', { origin: 'subagent' })
+  const peers = [a, b, child], tools = new Map(), titles = new Map(), archived = [], asks = [], created = []
+  let n = 0
+  const cold = new Map()
+  const services = {
+    agentPresets: { presetForSession: () => 'dispatcher', defaultId: 'default' },
+    approval: { async request(req) { asks.push(req); return approval } },
+    sessionController: {
+      async create(req) { const id = `new-${++n}`; created.push(req); peers.push(agent(id)); return { sessionId: id } },
+      async resolveAgent(id) { const found = peers.find(p => p.id === id) ?? cold.get(id); return found ? { agent: found } : { error: new Error('missing') } },
+      async list() { return { items: [...cold.keys()].map(id => ({ sessionId: id, projections: { values: { title: 'cold ' + id } } })) } },
+    },
+  }
+  const ctx = {
+    effect(fn) { fn() },
+    get: name => services[name],
+    tools: { register(def, options) { tools.set(def.name, { ...def, ...options }); return () => tools.delete(def.name) } },
+    workspaceRegistry: { archivedSessionIds: archived, list: () => [{ id: 'ws1', path: '/w', sessionIds: ['a'] }], async resolveByPath(p) { return p === '/w' ? { id: 'ws1' } : undefined }, async archiveSession(id, opts) { archived.push(id); this.lastOpts = opts }, async unarchiveSession(id) { archived.splice(archived.indexOf(id), 1) } },
+    agents: { get: id => peers.find(p => p.id === id), list: () => peers },
+    sessions: { async flush() { return true } },
+    sessionTitle: { get: s => titles.get(s), rename: (s, t) => titles.set(s, { title: t }) },
+  }
+  const enabled = new Set(on)
+  install(ctx, { manage: { has: id => enabled.has(id) } })
+  const call = (name, args, who = a) => tools.get(name).execute(args, { agent: who, signal: new AbortController().signal, callId: 'call-1' })
+  return { a, b, child, ctx, tools, titles, archived, asks, created, call, peers, cold, agent, enabled }
+}
+
+test('session management tools appear only in main sessions the user switched on', () => {
+  const m = managed()
+  for (const name of ['create_session', 'archive_session', 'unarchive_session']) {
+    assert.equal(m.tools.get(name).when({ agent: m.a }), true)
+    assert.equal(m.tools.get(name).when({ agent: m.b }), false, 'not switched on')
+    assert.equal(m.tools.get(name).when({ agent: m.child }), false, 'subagent')
+  }
+  m.enabled.delete('a'); assert.equal(m.tools.get('create_session').when({ agent: m.a }), false, 'switching off takes effect at once')
+})
+
+test('create_session starts a titled session in the caller workspace and preset, which can wake its creator', async () => {
+  const m = managed()
+  const r = await m.call('create_session', { task: 'review PR 42', title: '审查 PR 42' })
+  assert.equal(r.status, 'started'); assert.equal(r.checkpoint, 'flushed')
+  assert.deepEqual(m.created[0], { workspaceId: 'ws1', agentPreset: 'dispatcher' })
+  const s = m.peers.find(p => p.id === r.sessionId)
+  assert.equal(m.titles.get(s.session).title, '审查 PR 42')
+  assert.deepEqual(s.inbox[0].source, { kind: 'session-link', form: 'spawn', from: 'a' })
+  assert.equal(JSON.parse(s.inbox[0].content[0].text.split('\n')[1]).text, 'review PR 42')
+  // The created session's report wakes the idle creator by default.
+  assert.equal((await m.call('message_session', { to: 'a', text: 'done' }, s)).wakeRequested, true)
+  await m.call('create_session', { task: 'x', title: 'y', cwd: '/elsewhere' })
+  assert.deepEqual(m.created[1], { cwd: '/elsewhere', agentPreset: 'dispatcher' })
+})
+
+test('create_session validates input and bounds nesting and rate', async () => {
+  const m = managed()
+  for (const args of [{ task: ' ', title: 't' }, { task: 't', title: '' }, { task: 't', title: 'x'.repeat(121) }, { task: 't', title: 't', cwd: 'rel' }, { task: 't', title: 't', extra: 1 }]) await assert.rejects(m.call('create_session', args))
+  const first = await m.call('create_session', { task: 't', title: 'level 1' })
+  const l1 = m.peers.find(p => p.id === first.sessionId)
+  m.enabled.add(l1.id)
+  const second = await m.call('create_session', { task: 't', title: 'level 2' }, l1)
+  const l2 = m.peers.find(p => p.id === second.sessionId)
+  m.enabled.add(l2.id)
+  await assert.rejects(m.call('create_session', { task: 't', title: 'level 3' }, l2), /nest/)
+  for (let i = 0; i < 8; i++) await m.call('create_session', { task: 't', title: `r${i}` })
+  await assert.rejects(m.call('create_session', { task: 't', title: 'over' }), /At most/)
+})
+
+test('archive_session archives own creations directly and asks before archiving others', async () => {
+  const m = managed()
+  const { sessionId } = await m.call('create_session', { task: 't', title: 'mine' })
+  assert.deepEqual(await m.call('archive_session', { sessionId }), { status: 'archived', sessionId, approval: 'creator' })
+  assert.equal(m.asks.length, 0)
+  assert.deepEqual(await m.call('archive_session', { sessionId }), { status: 'already-archived', sessionId })
+  assert.deepEqual(await m.call('archive_session', { sessionId: 'b', stop: true }), { status: 'archived', sessionId: 'b', approval: 'user' })
+  assert.equal(m.asks[0].toolName, 'archive_session'); assert.equal(m.asks[0].callId, 'call-1'); assert.deepEqual(m.ctx.workspaceRegistry.lastOpts, { stopActivity: true })
+  await assert.rejects(m.call('archive_session', { sessionId: 'a' }), /different/)
+  await assert.rejects(m.call('archive_session', { sessionId: 'child' }), /different/)
+  const denied = managed({ approval: 'rejected' })
+  await assert.rejects(denied.call('archive_session', { sessionId: 'b' }), /not approved/i)
+  assert.deepEqual(denied.archived, [])
+})
+
+test('archived sessions can be listed and restored: own creations directly, others with approval', async () => {
+  const m = managed()
+  const { sessionId } = await m.call('create_session', { task: 't', title: 'mine' })
+  await m.call('archive_session', { sessionId })
+  await m.call('archive_session', { sessionId: 'b' })
+  // A cold archived session someone else created; resolvable through the session controller.
+  m.cold.set('old', m.agent('old')); m.archived.push('old')
+  const listed = await m.call('list_sessions', { archived: true })
+  assert.deepEqual(listed.sessions.map(s => [s.id, s.status]), [['old', 'archived'], ['b', 'archived'], [sessionId, 'archived']])
+  assert.equal(listed.sessions[0].title, 'cold old')
+  assert.equal(m.asks.length, 1)
+  assert.deepEqual(await m.call('unarchive_session', { sessionId }), { status: 'unarchived', sessionId, approval: 'creator' })
+  assert.equal(m.asks.length, 1, 'own creation needs no approval')
+  assert.deepEqual(await m.call('unarchive_session', { sessionId: 'old' }), { status: 'unarchived', sessionId: 'old', approval: 'user' })
+  assert.equal(m.asks.at(-1).toolName, 'unarchive_session')
+  assert.deepEqual(await m.call('unarchive_session', { sessionId }), { status: 'not-archived', sessionId })
+  await assert.rejects(m.call('unarchive_session', { sessionId: 'nope' }), /No archived session/)
+  await assert.rejects(m.call('unarchive_session', { sessionId: 'a' }), /itself/)
+  const denied = managed({ approval: 'rejected' }); denied.archived.push('b')
+  await assert.rejects(denied.call('unarchive_session', { sessionId: 'b' }), /not approved/i)
+  assert.deepEqual(denied.archived, ['b'])
+  const off = managed({ on: [] })
+  await assert.rejects(off.call('list_sessions', { archived: true }), /session management/)
+})
+
+test('the switch persists per session, privately, and only the owner can read or change it', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'session-link-'))
+  t.after(() => { if (dir.startsWith(tmpdir())) rmSync(dir, { recursive: true, force: true }) })
+  const store = createManageStore(join(dir, 'session-link'))
+  assert.equal(store.has('s1'), false)
+  store.set('s1', true); store.set('s2', true); store.set('s2', false)
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'session-link', 'manage.json'), 'utf8')), { version: 1, sessions: ['s1'] })
+  assert.equal(statSync(join(dir, 'session-link', 'manage.json')).mode & 0o777, 0o600)
+  assert.equal(createManageStore(join(dir, 'session-link')).has('s1'), true, 'survives restart')
+  assert.throws(() => store.set('../x', true))
+
+  const proto = SessionLink.prototype
+  const self = (kind) => ({ manage: store, ctx: { invocation: { peer: { principal: { kind } } } }, owner: proto.owner, mainOnly: proto.mainOnly })
+  const main = { id: 's3', header: { id: 's3' } }, sub = { id: 'c', header: { id: 'c', origin: 'subagent' } }
+  assert.deepEqual(await proto.manageState.call(self('owner'), main), { available: true, enabled: false })
+  assert.deepEqual(await proto.setManage.call(self('owner'), main, true), { available: true, enabled: true })
+  assert.equal(store.has('s3'), true)
+  assert.deepEqual(await proto.manageState.call(self('owner'), sub), { available: false, enabled: false })
+  await assert.rejects(proto.setManage.call(self('owner'), sub, true), /main sessions/)
+  await assert.rejects(proto.setManage.call(self('owner'), main, 'yes'), /boolean/)
+  await assert.rejects(proto.setManage.call(self('guest'), main, false), /owner/)
+  assert.equal(store.has('s3'), true)
+})
