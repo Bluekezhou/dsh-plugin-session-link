@@ -13,6 +13,7 @@
   "files": [
     "index.js",
     "manage-store.mjs",
+    "receipts.mjs",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",

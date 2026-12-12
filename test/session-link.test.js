@@ -7,7 +7,9 @@ import { mkdtempSync, rmSync, readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-function setup() {
+import { createReceipts } from '../receipts.mjs'
+
+function setup(receipts) {
   const agent = (id, header = {}) => ({ id, status: 'idle', session: { header }, inbox: [], starts: 0, steer(msg) { this.starts++; this.status = "running"; this.inbox.push(msg) }, inject(msg) { this.inbox.push(msg) } })
   const [a, b, c, child] = [agent('a'), agent('b'), agent('c'), agent('child', { origin: 'subagent' })]
   const peers = [a, b, c, child], tools = new Map(), disposers = [], flushed = []
@@ -19,7 +21,7 @@ function setup() {
     sessions: { async flush(s) { flushed.push(s); return true } },
     sessionTitle: { get: session => session === b.session ? { title: 'Build' } : undefined },
   }
-  install(ctx, { manage: { has: () => false } })
+  install(ctx, { manage: { has: () => false }, receipts })
   const call = (name, args, agent = a, signal = new AbortController().signal) => tools.get(name).execute(args, { agent, signal })
   return { a, b, child, ctx, call, tools, disposers, flushed }
 }
@@ -300,4 +302,132 @@ test('the switch persists per session, privately, and only the owner can read or
   await assert.rejects(proto.setManage.call(self('owner'), main, 'yes'), /boolean/)
   await assert.rejects(proto.setManage.call(self('guest'), main, false), /owner/)
   assert.equal(store.has('s3'), true)
+})
+
+test('concurrent and later retries reuse one reservation, scoped by sender and payload', async () => {
+  const { call, ctx, b, flushed } = setup()
+  const args = { to: 'b', text: 'review', idempotencyKey: 'review:v1', wake: true }
+  const [first, concurrent] = await Promise.all([call('message_session', args), call('message_session', args)])
+  assert.equal(concurrent.replayed, true)
+  assert.equal(concurrent.messageId, first.messageId)
+  assert.equal((await call('message_session', { wake: true, text: 'review', to: 'b', idempotencyKey: args.idempotencyKey })).status, 'queued')
+  assert.equal(flushed.length, 1)
+  assert.equal(b.starts, 1)
+  for (const change of [{ text: 'other' }, { wake: false }, { to: 'c' }]) {
+    await assert.rejects(call('message_session', { ...args, ...change }), /different arguments/)
+  }
+  for (const idempotencyKey of ['', 'invalid key', null, 123, 'x'.repeat(129)]) {
+    await assert.rejects(call('message_session', { ...args, idempotencyKey }), /idempotencyKey/)
+  }
+  assert.notEqual((await call('message_session', args, ctx.agents.get('c'))).messageId, first.messageId)
+  assert.equal(b.inbox.length, 2)
+})
+
+test('an ambiguous delivery or failed checkpoint never triggers a resend', async () => {
+  const { call, b, ctx } = setup()
+  b.inject = msg => { b.inbox.push(msg); throw new Error('observer failed') }
+  const send = idempotencyKey => call('message_session', { to: 'b', text: 'review', idempotencyKey })
+  const unknown = await send('unknown')
+  assert.equal(unknown.status, 'unknown')
+  assert.equal((await send('unknown')).messageId, unknown.messageId)
+  assert.equal((await call('session_message_status', { messageId: unknown.messageId })).status, 'unknown')
+  b.inject = msg => b.inbox.push(msg)
+  ctx.sessions.flush = async () => { throw new Error('offline') }
+  assert.equal((await send('flush')).checkpoint, 'failed')
+  assert.equal((await send('flush')).checkpoint, 'failed')
+  assert.equal(b.inbox.length, 2)
+})
+
+test('explicit reports are peer-bound, queryable only by original sender and cannot form report loops', async () => {
+  const { call, ctx, a, b, child } = setup()
+  const c = ctx.agents.get('c')
+  const { messageId } = await call('message_session', { to: 'b', text: 'task' })
+  const status = who => call('session_message_status', { messageId }, who)
+  for (const other of [b, c, child]) await assert.rejects(status(other))
+  const report = (overrides = {}, who = b) => call('message_session', { to: 'a', text: 'report', replyTo: messageId, result: 'blocked', ...overrides }, who)
+  await assert.rejects(report({}, c), /original messageId/)
+  await assert.rejects(report({ to: 'c' }), /original messageId/)
+  for (const invalid of [{ replyTo: undefined }, { result: undefined }, { result: 'ok' }]) await assert.rejects(report(invalid))
+  assert.equal(a.inbox.length, 0)
+  await call('message_session', { to: 'a', text: 'completed' }, b)
+  assert.equal((await status()).result, undefined)
+  await report()
+  assert.equal((await status()).result, 'blocked')
+  const complete = await report({ result: 'completed', idempotencyKey: 'done' })
+  await report({ result: 'completed', idempotencyKey: 'done' })
+  assert.equal(a.inbox.length, 3)
+  const body = JSON.parse(a.inbox.at(-1).content[0].text.split('\n')[1])
+  assert.equal(body.replyTo, messageId)
+  assert.equal(body.result, 'completed')
+  await assert.rejects(report({ to: 'b', replyTo: complete.messageId }, a), /original messageId/)
+  await report() // late blocker cannot downgrade the final result
+  assert.equal((await status()).result, 'completed')
+  assert.equal((await status()).reportMessageId, complete.messageId)
+  ctx.workspaceRegistry.archivedSessionIds = ['a']
+  await assert.rejects(status(), /archived/i)
+})
+
+test('create retries share one session and one queryable opening task, retaining management gates', async () => {
+  const m = managed()
+  const args = { task: 'review', title: 'Review', idempotencyKey: 'task-42' }
+  const spawn = () => m.call('create_session', args)
+  const [first, second] = await Promise.all([spawn(), spawn()])
+  assert.equal(first.messageId, second.messageId)
+  assert.equal(m.created.length, 1)
+  const target = m.ctx.agents.get(first.sessionId)
+  assert.equal(target.inbox.length, 1)
+  assert.equal(target.inbox[0].id, first.messageId)
+  assert.equal((await spawn()).sessionId, first.sessionId)
+  await assert.rejects(m.call('create_session', { ...args, model: 'different' }), /different arguments/)
+  await m.call('message_session', { to: 'a', text: 'review done', result: 'completed', replyTo: first.messageId }, target)
+  assert.equal((await m.call('session_message_status', { messageId: first.messageId })).result, 'completed')
+  m.enabled.delete('a')
+  await assert.rejects(spawn(), /switched off/)
+})
+
+test('creation uncertainty is reserved before controller effects, and a failed start is not recreated', async () => {
+  const m = managed()
+  const controller = m.ctx.get('sessionController')
+  const spawn = idempotencyKey => m.call('create_session', { title: 'Review', task: 'review', idempotencyKey })
+  controller.resolveAgent = async () => { throw new Error('cannot resolve') }
+  assert.equal((await spawn('one')).status, 'created')
+  assert.equal((await spawn('one')).sessionId, 'new-1')
+  assert.equal(m.created.length, 1)
+  let attempts = 0
+  controller.create = async () => { attempts++; throw new Error('interrupted') }
+  const first = await spawn('two')
+  assert.equal(first.status, 'unknown')
+  assert.equal((await spawn('two')).messageId, first.messageId)
+  assert.equal(attempts, 1)
+})
+
+test('receipt metadata survives restart, excludes bodies and keys, and expires after 30 days', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'session-link-receipts-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  let clock = 1
+  const open = () => setup(createReceipts(dir, () => clock))
+  const first = open()
+  const args = { to: 'b', text: 'sensitive-unpublished-text', idempotencyKey: 'private-retry-key' }
+  const { messageId } = await first.call('message_session', args)
+  first.disposers.forEach(f => f())
+  const file = join(dir, 'receipts.sqlite')
+  assert.equal(statSync(file).mode & 0o777, 0o600)
+  for (const text of [args.text, args.idempotencyKey]) assert.equal(readFileSync(file).includes(text), false)
+  const next = open()
+  try {
+    assert.equal((await next.call('message_session', args)).messageId, messageId)
+    assert.equal(next.b.inbox.length, 0)
+    assert.equal((await next.call('session_message_status', { messageId })).status, 'queued')
+    clock += 30 * 86400_000
+    await assert.rejects(next.call('session_message_status', { messageId }), /No recent/)
+    assert.notEqual((await next.call('message_session', args)).messageId, messageId)
+    assert.equal(next.b.inbox.length, 1)
+  } finally { next.disposers.forEach(f => f()) }
+})
+
+test('an unavailable receipt store fails before any peer delivery', async () => {
+  const { b, call } = setup(createReceipts(import.meta.filename))
+  await assert.rejects(call('message_session', { to: 'b', text: 'task', wake: true }))
+  assert.equal(b.inbox.length, 0)
+  assert.equal(b.starts, 0)
 })
