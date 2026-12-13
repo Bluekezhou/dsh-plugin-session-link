@@ -29,7 +29,11 @@ export function createReceipts(dir, now = Date.now) {
           status TEXT NOT NULL DEFAULT 'unknown', checkpoint TEXT, wake INTEGER,
           reply_to TEXT, result TEXT, UNIQUE(sender, kind, retry));
         CREATE INDEX IF NOT EXISTS receipts_age ON receipts(created);
-        CREATE INDEX IF NOT EXISTS receipts_reply ON receipts(reply_to);`)
+        CREATE INDEX IF NOT EXISTS receipts_reply ON receipts(reply_to);
+        PRAGMA foreign_keys=ON;
+        CREATE TABLE IF NOT EXISTS reply_refs (
+          ref INTEGER PRIMARY KEY AUTOINCREMENT,
+          message_id TEXT NOT NULL UNIQUE REFERENCES receipts(id) ON DELETE CASCADE);`)
       db = store
       return db
     } catch (e) { store.close(); throw e }
@@ -63,8 +67,12 @@ export function createReceipts(dir, now = Date.now) {
       const messageId = randomUUID()
       store.prepare('INSERT INTO receipts(id,sender,recipient,kind,retry,fingerprint,created,reply_to,result) VALUES(?,?,?,?,?,?,?,?,?)')
         .run(messageId, sender, args.to ?? null, kind, args.idempotencyKey === undefined ? null : hash(args.idempotencyKey), fingerprint(args), now(), args.replyTo ?? null, args.result ?? null)
+      // Never reuse a number after expiry, even when the receipts table empties.
+      const ref = args.replyTo === undefined
+        ? store.prepare('INSERT INTO reply_refs(message_id) VALUES(?)').run(messageId).lastInsertRowid
+        : undefined
       store.exec('COMMIT')
-      return { messageId }
+      return { messageId, ref }
     } catch (e) { store.exec('ROLLBACK'); throw e }
   }
   function finish(receipt) {
@@ -84,5 +92,16 @@ export function createReceipts(dir, now = Date.now) {
       ORDER BY (result='completed') DESC, rowid DESC LIMIT 1`).get(messageId, row.recipient, sender)
     return { ...view(row), ...(report && { result: report.result, reportMessageId: report.id }) }
   }
-  return { prior, reserve, finish, status, close() { closed = true; db?.close(); db = undefined } }
+  function incoming(recipient, message) {
+    const numeric = Number.isSafeInteger(message) && message > 0
+    if (!numeric && !(typeof message === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(message))) {
+      throw new Error('Use the integer replyRef from the host header or the exact original messageId.')
+    }
+    const row = open().prepare(`SELECT id,sender FROM receipts WHERE recipient=? AND created>?
+      AND reply_to IS NULL AND status!='created' AND id=${numeric ? '(SELECT message_id FROM reply_refs WHERE ref=?)' : '?'}`)
+      .get(recipient, now() - ttl, message)
+    if (!row) throw new Error('No matching original messageId for this recipient. Copy replyRef from the incoming host header (30 days; reports cannot be replied to).')
+    return row
+  }
+  return { prior, reserve, finish, status, incoming, close() { closed = true; db?.close(); db = undefined } }
 }

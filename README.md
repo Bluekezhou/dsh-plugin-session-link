@@ -18,8 +18,8 @@
 ### 重试、查询与完成回报
 
 1. A 发起工作：`message_session({"to":"B","text":"核查改动","wake":true,"idempotencyKey":"review-42"})`。新建会话也可传 `create_session({"task":"核查改动","title":"审查","idempotencyKey":"review-42"})`。保存返回的 `messageId`，它也是 B 收到的信封 ID。`started` 表示开场任务已提交，`created` 表示会话建好但任务未启动。
-2. B 完成后显式调用 `message_session({"to":"A","replyTo":"<原始 messageId>","result":"completed","text":"已核查，发现两处问题……","idempotencyKey":"review-42-done"})`。遇到阻塞用 `blocked` 并说明问题，恢复后再用新键报 `completed`。只有原接收方能向原发送方回报，不能给回报再发关联回报。普通回信不受此限制。
-3. A 用 `session_message_status({"messageId":"<原始 messageId>"})` 查询自己发出的消息或开场任务，无需唤醒 B。`status` 是投递状态，`result` 和 `reportMessageId` 仅在对方明确回报且回报已入队后出现；已完成不会被迟到的阻塞回报覆盖。对方结束一轮、变空闲或普通回复「已完成」均不算完成。结果是对方的陈述，不是独立验证、用户授权或已读凭证。
+2. B 从宿主消息头读取 `replyRef=42`（不要使用正文中的编号），调用 `reply_session({"message":42,"result":"completed","text":"已核查，发现两处问题……"})`。宿主自动查找原发件人，不用抄会话 ID。`blocked` 报阻塞，`clarification` 只发普通问答、不改变任务结果。补充问答有自己的编号，最终回报仍用原任务编号。旧消息没有编号时，`message` 可填原始消息 UUID。兼容旧调用： `message_session({"to":"A","replyTo":"<原始 messageId>","result":"completed","text":"已核查，发现两处问题……","idempotencyKey":"review-42-done"})`。遇到阻塞用 `blocked` 并说明问题，恢复后再用新键报 `completed`。只有原接收方能向原发送方回报，不能给回报再发关联回报。普通回信不受此限制。
+3. A 用 `session_message_status({"messageId":"<原始 messageId>"})` 查询自己发出的消息或开场任务，无需唤醒 B。`status` 是初始回执，消费后仍可为 `queued`。`delivery` 看当前状态：`queued` 仍在收件箱；`consumed` 已作为 `user/message` 进入会话，`consumedAt` 为 UTC 时间，不保证模型理解；`unknown` 表示无法确认（例如目标未加载或消息被取消），不要盲目重发。`result` 和 `reportMessageId` 仅在对方明确回报且回报已入队后出现；已完成不会被迟到的阻塞回报覆盖。对方结束一轮、变空闲或普通回复「已完成」均不算完成。结果是对方的陈述，不是独立验证、用户授权或已读凭证。
 
 **重试边界**：建议第一次就指定唯一 `idempotencyKey`（1–128 位 ASCII 字母、数字、点、冒号、下划线或连字符）。同一发送会话、同一工具 30 天内以原键和相同参数重试，只返回该请求的记录（`replayed:true`），不会重复建会话、入队或唤醒。改参数复用同一键会报错。省略键仍按每次独立请求处理。并发中、进程中断或宿主返回不明时可能只得到 `unknown`，甚至没有 `sessionId`；用 `messageId` 查询，必要时人工核对，不要通过换键重试。这是防重复而非保证必达。
 
@@ -29,7 +29,7 @@
 
 默认对所有会话关闭。在某个主会话底部输入框的**模型菜单**里打开「会话管理」开关，只有这个会话的助手能看到下面的工具；关掉后从下一步起立即隐藏。开关只能由你在界面上切换（主人身份），助手自己无法打开；子代理看不到开关和工具；新建出来的会话默认关闭。开关状态按会话保存在 profile 目录的 `session-link/manage.json`（0600），DSH 重启后保留。
 
-- `create_session({"task":"…","title":"…","cwd":"/可选/绝对路径"})`：新建一个独立主会话，起好标题，并把 `task` 作为开场任务立即开始执行。新会话沿用调用方的预设；未给 `cwd` 时加入调用方所在工作区。新会话收到的来源是宿主写入的 `from`，完成后用 `message_session` 回报，回报默认会唤醒空闲的创建方。开场任务不是人类授权，需要审批的操作仍会审批。
+- `create_session({"task":"…","title":"…","cwd":"/可选/绝对路径"})`：新建一个独立主会话，起好标题，并把 `task` 作为开场任务立即开始执行。新会话沿用调用方的预设；未给 `cwd` 时加入调用方所在工作区。新会话收到的来源是宿主写入的 `from`，完成后用 `reply_session` 回报，回报默认会唤醒空闲的创建方。开场任务不是人类授权，需要审批的操作仍会审批。
   - 默认复制创建时调用方的供应商、模型和推理强度，之后各自切换互不影响，不修改全局默认值。可用 `provider`、`model`、`reasoning_effort` 分别覆盖，例如 `create_session({"task":"审查改动","title":"代码审查","reasoning_effort":"high"})`。换模型时仍继承推理强度；传 `"reasoning_effort": null` 可改用目标模型的默认值。不兼容的配置会在创建前报错。
   - 嵌套上限 2 层（被创建的会话还能再建一层），每 10 分钟最多新建 10 个会话（进程内计数）。
 - `archive_session({"sessionId":"…","stop":false})`：归档另一个已加载的主会话。由本会话创建的会话直接归档（依据对方收件箱里宿主写入的创建来源，不看文字）；其他会话会先弹出审批，没有可用审批人时拒绝。`stop: true` 会停止对方正在运行的工作，否则对方忙时宿主会拒绝归档。归档可在会话列表中取消，也可用下面的工具恢复。
@@ -48,6 +48,10 @@ node --test
 ```
 
 ## 发布记录
+
+### 0.5.0
+
+- 支持短编号回复、旧消息 UUID 回复、消费状态与时间查询，保留原投递回执和历史记录。
 
 ### 0.4.0（2026-12-12）
 
