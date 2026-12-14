@@ -163,7 +163,8 @@ function managed({ on = ['a'], approval = 'allowed-once' } = {}) {
   }
   const services = {
     agentPresets: { presetForSession: () => 'dispatcher', defaultId: 'default' },
-    approval: { async request(req) { asks.push(req); return approval } },
+    approval: { overrideOf: () => 'ask', async request(req) { asks.push(req); return approval } },
+    userQuestions: {},
     sessionController: {
       async create(req) { const id = `new-${++n}`; created.push(req); publish(agent(id)); return { sessionId: id } },
       async resolveAgent(id) { const found = peers.find(p => p.id === id) ?? (cold.has(id) && publish(cold.get(id))); return found ? { agent: found } : { error: new Error('missing') } },
@@ -277,6 +278,46 @@ test('archive_session archives own creations directly and asks before archiving 
   const denied = managed({ approval: 'rejected' })
   await assert.rejects(denied.call('archive_session', { sessionId: 'b' }), /not approved/i)
   assert.deepEqual(denied.archived, [])
+})
+
+test('never policy still requires a blocking one-time confirmation for other sessions', async () => {
+  const m = managed({ approval: 'rejected' })
+  m.ctx.get('approval').overrideOf = () => 'never'
+  const prompts = []
+  m.ctx.get('userQuestions').ask = async req => {
+    const [q] = req.questions
+    assert.equal(req.agent, m.a)
+    assert.equal(req.wait, undefined)
+    assert.equal(q.intent.kind, 'approval')
+    assert.equal(q.intent.remember, undefined)
+    prompts.push(q)
+    return { answers: [{ id: q.id, selected: [q.intent.approve] }] }
+  }
+  const own = await m.call('create_session', { task: 't', title: 'mine' })
+  await m.call('archive_session', { sessionId: own.sessionId })
+  await m.call('unarchive_session', { sessionId: own.sessionId })
+  assert.equal(prompts.length, 0)
+  m.titles.set(m.b.session, { title: '自动管线2' })
+  await m.call('archive_session', { sessionId: 'b', stop: true })
+  assert.deepEqual(m.archived, ['b'])
+  await m.call('unarchive_session', { sessionId: 'b' })
+  assert.deepEqual(m.archived, [])
+  assert.deepEqual(prompts.map(q => q.id), ['archive_session', 'unarchive_session'])
+  assert.match(prompts[0].intent.display.question.zh, /自动管线2.*停止/)
+  assert.equal(m.asks.length, 0)
+})
+
+test('no session change on skipped, custom, ambiguous, rejected or unavailable confirmation', async () => {
+  const m = managed()
+  m.ctx.get('approval').overrideOf = () => 'never'
+  for (const answer of [{ selected: [] }, { selected: ['Reject'] },
+    { selected: ['Approve once', 'Reject'] }, { selected: ['Approve once'], custom: 'yes' }]) {
+    m.ctx.get('userQuestions').ask = async () => ({ answers: [{ id: 'archive_session', ...answer }] })
+    await assert.rejects(m.call('archive_session', { sessionId: 'b' }), /Not approved/)
+  }
+  m.ctx.get('userQuestions').ask = async () => { throw new Error('unavailable') }
+  await assert.rejects(m.call('archive_session', { sessionId: 'b' }), /unavailable/)
+  assert.deepEqual(m.archived, [])
 })
 
 test('archived sessions can be listed and restored: own creations directly, others with approval', async () => {

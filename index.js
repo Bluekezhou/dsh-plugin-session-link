@@ -284,6 +284,29 @@ export function install(ctx, { manage, receipts = createReceipts() }) {
     const service = ctx.get?.('approval')
     if (!service) throw new Error(`${toolName} on a session this session did not create needs user approval, which is unavailable here.`)
     const displayReason = text(label)
+    // Only use the policy-driven prompt when the session explicitly asks.
+    // An inherited default may also be 'never'. Never retry a real rejection.
+    if (service.overrideOf(agent.session) !== 'ask') {
+      const questions = ctx.get?.('userQuestions')
+      if (!questions) throw new Error('Session confirmation unavailable. No changes made.')
+      const approve = 'Approve once', reject = 'Reject'
+      const requester = ctx.sessionTitle.get(agent.session)?.title?.slice(0, 120) || agent.id
+      const detail = { en: `Requested by: ${requester}`, zh: `发起会话：${requester}` }
+      const { answers } = await questions.ask({
+        agent, signal: exec.signal,
+        questions: [{
+          id: toolName, question: displayReason.en, detail: detail.en,
+          options: [{ label: approve }, { label: reject }],
+          intent: { kind: 'approval', approve, reject, display: { question: displayReason, detail } },
+        }],
+      })
+      const answer = answers?.[0]
+      if (exec.signal?.aborted || answers?.length !== 1 || answer?.id !== toolName || answer.custom != null ||
+          !Array.isArray(answer.selected) || answer.selected.length !== 1 || answer.selected[0] !== approve) {
+        throw new Error('Not approved. No changes made.')
+      }
+      return
+    }
     const outcome = await service.request({ agent, toolName, callId: exec.callId, signal: exec.signal, reason: displayReason.en, displayReason })
     if (outcome !== 'allowed-once') throw new Error(`Not approved (${outcome}).`)
   }
