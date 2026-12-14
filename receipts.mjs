@@ -113,6 +113,12 @@ export function createReceipts(dir, now = Date.now) {
     if (row.reply_to) throw new Error('This is a report, not an original messageId. Do not acknowledge it. Use list_pending_replies for your own tasks.')
     return row
   }
+  // Only backfill an admitted legacy message when its pending entry is shown.
+  function ensureRef(id) {
+    const store = open()
+    store.prepare('INSERT INTO reply_refs(message_id) VALUES(?) ON CONFLICT(message_id) DO NOTHING').run(id)
+    return store.prepare('SELECT ref FROM reply_refs WHERE message_id=?').get(id).ref
+  }
   function pending(recipient, includeMessages) {
     return open().prepare(`SELECT r.id,r.sender,r.created,f.ref,
       (SELECT p.id FROM receipts p WHERE p.reply_to=r.id AND p.status='unknown' ORDER BY p.rowid DESC LIMIT 1) AS uncertain,
@@ -123,5 +129,5 @@ export function createReceipts(dir, now = Date.now) {
         AND NOT EXISTS (SELECT 1 FROM receipts p WHERE p.reply_to=r.id AND p.status='queued')
       ORDER BY r.created DESC,r.rowid DESC`).all(recipient, now() - ttl, Number(includeMessages))
   }
-  return { prior, reserve, finish, status, incoming, pending, close() { closed = true; db?.close(); db = undefined } }
+  return { prior, reserve, finish, status, incoming, pending, ensureRef, close() { closed = true; db?.close(); db = undefined } }
 }

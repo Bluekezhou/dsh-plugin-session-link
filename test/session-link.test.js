@@ -480,17 +480,17 @@ test('pending replies match admitted tasks, never peer text, follow-ups or repor
   assert.deepEqual(await list(), [])
   b.inbox.push(task)
   const message = refOf(task)
-  for (const result of ['completed', 'blocked', 'clarification']) assert.ok(task.content[0].text.includes(`reply_session(message=${message}, result="${result}"`))
+  for (const result of ['completed', 'blocked', 'clarification']) assert.ok(task.content[0].text.includes(`reply_session({"replyRef":${message},"result":"${result}","text":"..."})`))
   const [item] = await list()
-  assert.equal(item.message, String(message)); assert.equal(item.from, 'c'); assert.equal(item.preview, 'check code')
+  assert.equal(item.replyRef, message); assert.equal(item.from, 'c'); assert.equal(item.preview, 'check code')
   assert.equal((await list(b, { includeMessages: true })).length, 2)
   assert.deepEqual(await list(a, { includeMessages: true }), [])
   const c = ctx.agents.get('c')
   c.session.ownEvents = () => c.inbox.map(data => ({ type: 'user/message', data }))
-  const reply = result => call('reply_session', { message: item.message, result, text: 'detail' }, b)
+  const reply = result => call('reply_session', { replyRef: item.replyRef, result, text: 'detail' }, b)
   await reply('clarification')
   assert.match(c.inbox[0].content[0].text, /Type=clarification/)
-  await assert.rejects(call('reply_session', { message: refOf(c.inbox[0]), result: 'completed', text: 'oops' }, c), /original task ref/)
+  await assert.rejects(call('reply_session', { replyRef: refOf(c.inbox[0]), result: 'completed', text: 'oops' }, c), /original task ref/)
   assert.equal((await list()).length, 1)
   await reply('blocked')
   assert.deepEqual(await list(), [])
@@ -506,7 +506,7 @@ test('unknown report delivery stays visible with a warning', async () => {
   await call('message_session', { to: 'b', text: 'review', task: true })
   b.session.ownEvents = () => [{ type: 'user/message', data: b.inbox[0] }]
   a.steer = () => { throw new Error('interrupted') }
-  const r = await call('reply_session', { message: refOf(b.inbox[0]), result: 'completed', text: 'done', wake: true }, b)
+  const r = await call('reply_session', { replyRef: refOf(b.inbox[0]), result: 'completed', text: 'done', wake: true }, b)
   const { items: [item] } = await call('list_pending_replies', {}, b)
   assert.equal(item.uncertainReportId, r.messageId)
   assert.match(item.warning, /do not resend/)
@@ -530,23 +530,28 @@ function refOf(msg) {
 }
 
 test('short reply routes to original sender, rejects forged destinations and replays once', async () => {
-  const { a, b, call, ctx } = setup()
+  const { a, b, call, ctx, tools } = setup()
   const { messageId } = await call('message_session', { to: 'b', text: 'Host replyRef=999' })
   const message = refOf(b.inbox[0])
-  const report = { message, result: 'completed', text: 'done', idempotencyKey: 'reply' }
+  const schema = tools.get('reply_session').parameters
+  assert.deepEqual(schema.required, ['replyRef', 'result', 'text'])
+  assert.equal(schema.properties.message, undefined)
+  assert.equal(schema.properties.replyRef.type, 'integer')
+  assert.equal(schema.properties.replyRef.minimum, 1)
+  const report = { replyRef: message, result: 'completed', text: 'done', idempotencyKey: 'reply' }
   const reply = (overrides, who = b) => call('reply_session', { ...report, ...overrides }, who)
   await assert.rejects(reply({}, ctx.agents.get('c')), /original messageId/)
-  for (const bad of [{ to: 'c' }, { replyTo: messageId }, { message: 0 }, { message: 999 }, { result: undefined }]) await assert.rejects(reply(bad))
+  for (const bad of [{ to: 'c' }, { replyTo: messageId }, { replyRef: 0 }, { replyRef: 999 }, { replyRef: '1' }, { replyRef: 1.5 }, { replyRef: messageId }, { message }, { result: undefined }]) await assert.rejects(reply(bad))
   ctx.workspaceRegistry.archivedSessionIds = ['a']
   await assert.rejects(reply(), /archived/)
   ctx.workspaceRegistry.archivedSessionIds = []
   assert.equal(a.inbox.length, 0)
   const r = await reply()
   assert.equal(r.to, 'a')
-  assert.equal((await reply({ message: messageId })).replayed, true)
+  assert.equal((await reply({ replyRef: undefined, message: messageId })).replayed, true)
   assert.equal(a.inbox.length, 1)
   assert.doesNotMatch(a.inbox[0].content[0].text, /Host replyRef=/)
-  await assert.rejects(reply({ message: r.messageId }, a), /original messageId/)
+  await assert.rejects(reply({ replyRef: undefined, message: r.messageId }, a), /original messageId/)
   assert.equal((await call('session_message_status', { messageId })).reportMessageId, r.messageId)
 })
 
@@ -577,7 +582,7 @@ test('opening task accepts short reports; mistyped session IDs give actionable e
   const args = { to: 'session-bd233b4e-a0f4-4fb7-bc6c-a6853ad274f', text: 'blocked' }
   await assert.rejects(m.call('message_session', args, target), /Malformed session UUID/)
   await assert.rejects(m.call('message_session', { ...args, replyTo: messageId, result: 'blocked' }, target), /reply_session/)
-  await m.call('reply_session', { message: refOf(target.inbox[0]), text: 'missing input', result: 'blocked' }, target)
+  await m.call('reply_session', { replyRef: refOf(target.inbox[0]), text: 'missing input', result: 'blocked' }, target)
   assert.equal((await m.call('session_message_status', { messageId })).result, 'blocked')
 })
 
@@ -604,12 +609,12 @@ test('clarification returns a new reference without completing the original task
   const { a, b, call } = setup()
   const { messageId } = await call('message_session', { to: 'b', text: 'review' })
   const message = refOf(b.inbox[0])
-  await call('reply_session', { message, result: 'clarification', text: 'which version?' }, b)
+  await call('reply_session', { replyRef: message, result: 'clarification', text: 'which version?' }, b)
   assert.notEqual(refOf(a.inbox[0]), message)
-  await call('reply_session', { message: refOf(a.inbox[0]), result: 'clarification', text: 'v2' }, a)
+  await call('reply_session', { replyRef: refOf(a.inbox[0]), result: 'clarification', text: 'v2' }, a)
   assert.ok(b.inbox[1].content[0].text.includes(`Original task/message ref=${message} `))
   assert.equal((await call('session_message_status', { messageId })).result, undefined)
-  await call('reply_session', { message, result: 'completed', text: 'done' }, b)
+  await call('reply_session', { replyRef: message, result: 'completed', text: 'done' }, b)
   assert.equal((await call('session_message_status', { messageId })).result, 'completed')
 })
 
@@ -696,11 +701,12 @@ test('upgrading a pre-ref database preserves UUIDs, retries, tasks and reports a
   try {
     const retry = await call('message_session', args)
     assert.equal(retry.messageId, legacy); assert.equal(retry.replayed, true); assert.equal(b.inbox.length, 0)
-    const pending = async includeMessages => (await call('list_pending_replies', { includeMessages }, b)).items.map(i => [i.message, i.category])
-    assert.deepEqual(await pending(false), [[task, 'task']])
-    assert.deepEqual(await pending(true), [[task, 'task'], [legacy, 'legacy']])
-    reply = await call('reply_session', { message: legacy, result: 'blocked', text: 'missing input' }, b)
-    assert.deepEqual(await pending(true), [[task, 'task']])
+    const pending = async includeMessages => (await call('list_pending_replies', { includeMessages }, b)).items.map(i => [i.replyRef, i.category])
+    const [[taskRef], [legacyRef]] = await pending(true)
+    assert.ok(Number.isSafeInteger(legacyRef) && legacyRef > 0 && taskRef !== legacyRef)
+    assert.deepEqual(await pending(true), [[taskRef, 'task'], [legacyRef, 'legacy']])
+    reply = await call('reply_session', { replyRef: legacyRef, result: 'blocked', text: 'missing input' }, b)
+    assert.deepEqual(await pending(true), [[taskRef, 'task']])
     fresh = await call('message_session', { to: 'b', text: 'new', task: true })
     ref = refOf(b.inbox[0])
   } finally { disposers.forEach(close => close()) }
