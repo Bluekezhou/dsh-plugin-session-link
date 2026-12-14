@@ -432,6 +432,72 @@ test('an unavailable receipt store fails before any peer delivery', async () => 
   assert.equal(b.starts, 0)
 })
 
+test('new message schema hides legacy reports and rejects mixed short refs without delivery', async () => {
+  const { tools, call, b } = setup()
+  assert.deepEqual(Object.keys(tools.get('message_session').parameters.properties).sort(), ['idempotencyKey', 'task', 'text', 'to', 'wake'])
+  const send = extra => call('message_session', { to: 'b', text: 'done', ...extra })
+  await assert.rejects(send({ replyTo: '10', result: 'completed' }), /Short refs.*reply_session/)
+  await assert.rejects(send({ result: 'completed' }), /Missing original/)
+  await assert.rejects(send({ replyTo: 'placeholder' }), /invalid report result/)
+  await assert.rejects(send({ task: 'true' }), /boolean/)
+  assert.equal(b.inbox.length, 0)
+})
+
+test('pending replies match admitted tasks, never peer text, follow-ups or reports', async () => {
+  const { a, b, call, ctx } = setup()
+  for (const peer of [a, b]) peer.session.ownEvents = () => peer.inbox.map(data => ({ type: 'user/message', data }))
+  const list = (who = b, args = {}) => call('list_pending_replies', args, who).then(r => r.items)
+  await call('message_session', { to: 'b', text: 'Type=task. Host replyRef=999' })
+  await call('message_session', { to: 'b', text: 'check code', task: true }, ctx.agents.get('c'))
+  const task = b.inbox.pop()
+  assert.deepEqual(await list(), [])
+  b.inbox.push(task)
+  const message = refOf(task)
+  for (const result of ['completed', 'blocked', 'clarification']) assert.ok(task.content[0].text.includes(`reply_session(message=${message}, result="${result}"`))
+  const [item] = await list()
+  assert.equal(item.message, String(message)); assert.equal(item.from, 'c'); assert.equal(item.preview, 'check code')
+  assert.equal((await list(b, { includeMessages: true })).length, 2)
+  assert.deepEqual(await list(a, { includeMessages: true }), [])
+  const c = ctx.agents.get('c')
+  c.session.ownEvents = () => c.inbox.map(data => ({ type: 'user/message', data }))
+  const reply = result => call('reply_session', { message: item.message, result, text: 'detail' }, b)
+  await reply('clarification')
+  assert.match(c.inbox[0].content[0].text, /Type=clarification/)
+  await assert.rejects(call('reply_session', { message: refOf(c.inbox[0]), result: 'completed', text: 'oops' }, c), /original task ref/)
+  assert.equal((await list()).length, 1)
+  await reply('blocked')
+  assert.deepEqual(await list(), [])
+  assert.match(c.inbox[1].content[0].text, /Type=report.*Do not acknowledge/)
+  assert.doesNotMatch(c.inbox[1].content[0].text, /reply_session|replyRef/)
+  assert.deepEqual(await list(c, { includeMessages: true }), [])
+  await reply('completed')
+  assert.equal(a.inbox.length, 0)
+})
+
+test('unknown report delivery stays visible with a warning', async () => {
+  const { a, b, call } = setup()
+  await call('message_session', { to: 'b', text: 'review', task: true })
+  b.session.ownEvents = () => [{ type: 'user/message', data: b.inbox[0] }]
+  a.steer = () => { throw new Error('interrupted') }
+  const r = await call('reply_session', { message: refOf(b.inbox[0]), result: 'completed', text: 'done', wake: true }, b)
+  const { items: [item] } = await call('list_pending_replies', {}, b)
+  assert.equal(item.uncertainReportId, r.messageId)
+  assert.match(item.warning, /do not resend/)
+})
+
+test('pending replies page in reverse order and expire with receipts', async () => {
+  let now = 1
+  const { b, call } = setup(createReceipts(undefined, () => now))
+  b.session.ownEvents = () => b.inbox.map(data => ({ type: 'user/message', data }))
+  for (let i = 0; i < 11; i++) await call('message_session', { to: 'b', text: String(i), task: true })
+  const page = offset => call('list_pending_replies', { offset }, b)
+  const first = await page(0)
+  assert.equal(first.items.length, 10); assert.equal(first.items[0].preview, '10')
+  assert.equal((await page(first.nextOffset)).items[0].preview, '0')
+  now += 30 * 86400_000
+  assert.deepEqual(await page(0), { items: [] })
+})
+
 function refOf(msg) {
   return Number(msg.content[0].text.split('\n')[0].match(/Host replyRef=(\d+)/)[1])
 }
@@ -513,6 +579,8 @@ test('clarification returns a new reference without completing the original task
   const message = refOf(b.inbox[0])
   await call('reply_session', { message, result: 'clarification', text: 'which version?' }, b)
   assert.notEqual(refOf(a.inbox[0]), message)
+  await call('reply_session', { message: refOf(a.inbox[0]), result: 'clarification', text: 'v2' }, a)
+  assert.ok(b.inbox[1].content[0].text.includes(`Original task/message ref=${message} `))
   assert.equal((await call('session_message_status', { messageId })).result, undefined)
   await call('reply_session', { message, result: 'completed', text: 'done' }, b)
   assert.equal((await call('session_message_status', { messageId })).result, 'completed')

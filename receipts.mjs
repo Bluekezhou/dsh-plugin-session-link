@@ -31,6 +31,9 @@ export function createReceipts(dir, now = Date.now) {
         CREATE INDEX IF NOT EXISTS receipts_age ON receipts(created);
         CREATE INDEX IF NOT EXISTS receipts_reply ON receipts(reply_to);
         PRAGMA foreign_keys=ON;
+        CREATE TABLE IF NOT EXISTS message_types (
+          message_id TEXT PRIMARY KEY REFERENCES receipts(id) ON DELETE CASCADE,
+          type TEXT NOT NULL, root_id TEXT);
         CREATE TABLE IF NOT EXISTS reply_refs (
           ref INTEGER PRIMARY KEY AUTOINCREMENT,
           message_id TEXT NOT NULL UNIQUE REFERENCES receipts(id) ON DELETE CASCADE);`)
@@ -67,6 +70,10 @@ export function createReceipts(dir, now = Date.now) {
       const messageId = randomUUID()
       store.prepare('INSERT INTO receipts(id,sender,recipient,kind,retry,fingerprint,created,reply_to,result) VALUES(?,?,?,?,?,?,?,?,?)')
         .run(messageId, sender, args.to ?? null, kind, args.idempotencyKey === undefined ? null : hash(args.idempotencyKey), fingerprint(args), now(), args.replyTo ?? null, args.result ?? null)
+      if (kind === 'relay' && args.replyTo === undefined) {
+        store.prepare('INSERT INTO message_types(message_id,type,root_id) VALUES(?,?,?)')
+          .run(messageId, args.task ? 'task' : args.clarificationOf ? 'clarification' : 'message', args.rootId ?? null)
+      }
       // Never reuse a number after expiry, even when the receipts table empties.
       const ref = args.replyTo === undefined
         ? store.prepare('INSERT INTO reply_refs(message_id) VALUES(?)').run(messageId).lastInsertRowid
@@ -97,11 +104,24 @@ export function createReceipts(dir, now = Date.now) {
     if (!numeric && !(typeof message === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(message))) {
       throw new Error('Use the integer replyRef from the host header or the exact original messageId.')
     }
-    const row = open().prepare(`SELECT id,sender FROM receipts WHERE recipient=? AND created>?
-      AND reply_to IS NULL AND status!='created' AND id=${numeric ? '(SELECT message_id FROM reply_refs WHERE ref=?)' : '?'}`)
+    const row = open().prepare(`SELECT id,sender,reply_to,type,coalesce(root_id,id) AS rootId,
+      (SELECT ref FROM reply_refs WHERE message_id=coalesce(root_id,id)) AS rootRef
+      FROM receipts LEFT JOIN message_types ON message_id=id
+      WHERE recipient=? AND created>? AND status!='created' AND id=${numeric ? '(SELECT message_id FROM reply_refs WHERE ref=?)' : '?'}`)
       .get(recipient, now() - ttl, message)
-    if (!row) throw new Error('No matching original messageId for this recipient. Copy replyRef from the incoming host header (30 days; reports cannot be replied to).')
+    if (!row) throw new Error('No matching original messageId for this session within 30 days. Check list_pending_replies; never guess a ref.')
+    if (row.reply_to) throw new Error('This is a report, not an original messageId. Do not acknowledge it. Use list_pending_replies for your own tasks.')
     return row
   }
-  return { prior, reserve, finish, status, incoming, close() { closed = true; db?.close(); db = undefined } }
+  function pending(recipient, includeMessages) {
+    return open().prepare(`SELECT r.id,r.sender,r.created,f.ref,
+      (SELECT p.id FROM receipts p WHERE p.reply_to=r.id AND p.status='unknown' ORDER BY p.rowid DESC LIMIT 1) AS uncertain,
+      CASE WHEN r.kind='spawn' THEN 'task' ELSE coalesce(t.type,'legacy') END AS category
+      FROM receipts r LEFT JOIN message_types t ON t.message_id=r.id LEFT JOIN reply_refs f ON f.message_id=r.id
+      WHERE r.recipient=? AND r.created>? AND r.reply_to IS NULL AND r.status IN ('queued','started')
+        AND (r.kind='spawn' OR t.type='task' OR (? AND coalesce(t.type,'legacy')!='clarification'))
+        AND NOT EXISTS (SELECT 1 FROM receipts p WHERE p.reply_to=r.id AND p.status='queued')
+      ORDER BY r.created DESC,r.rowid DESC`).all(recipient, now() - ttl, Number(includeMessages))
+  }
+  return { prior, reserve, finish, status, incoming, pending, close() { closed = true; db?.close(); db = undefined } }
 }

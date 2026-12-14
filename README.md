@@ -12,14 +12,16 @@
 ## 工具与回执
 
 - `list_sessions({})`：发现同一 Host 已加载的主会话。结果可用 `offset` 和 `limit` 翻页；不是历史会话目录。
-- `message_session({"to":"<完整会话 ID>","text":"接口评审已完成"})`：给指定目标投递文本；回复时把 `to` 换成来信信封中的 `from`。首次联系默认只入队；对方曾给本会话发过消息时，省略 `wake` 会自动唤醒空闲的对方。对方运行中时只投递一次。显式 `wake: false` 可静默投递。唤醒不要求回信，插件不会自动发送确认消息。需要立即处理时，指定 `"wake": true`（例如「给 B 发消息并唤醒它」）。空闲目标会被请求启动模型处理，运行中的目标在下一可处理步骤接收消息。回执 `wakeRequested: true` 不代表已读或已回复。子代理不参与。已归档的会话不出现在列表中，也不能发送或接收新消息，即使持有旧 ID。取消归档后，仍加载的主会话可恢复通信。
+- `message_session({"to":"<完整会话 ID>","text":"接口评审已完成"})`：只用于新消息或派发任务；派发时加 `task: true`，回复用 `reply_session`，无需填写收件人。首次联系默认只入队；对方曾给本会话发过消息时，省略 `wake` 会自动唤醒空闲的对方。对方运行中时只投递一次。显式 `wake: false` 可静默投递。唤醒不要求回信，插件不会自动发送确认消息。需要立即处理时，指定 `"wake": true`（例如「给 B 发消息并唤醒它」）。空闲目标会被请求启动模型处理，运行中的目标在下一可处理步骤接收消息。回执 `wakeRequested: true` 不代表已读或已回复。子代理不参与。已归档的会话不出现在列表中，也不能发送或接收新消息，即使持有旧 ID。取消归档后，仍加载的主会话可恢复通信。
 - `status: queued` 表示进入接收方队列，不是已读回执。`checkpoint: flushed` 表示宿主已确认刷新会话记录；`unavailable` 或 `failed` 不应当作消息未发送。`status: unknown` 表示无法确认是否入队，不要自动重发。
 
 ### 重试、查询与完成回报
 
-1. A 发起工作：`message_session({"to":"B","text":"核查改动","wake":true,"idempotencyKey":"review-42"})`。新建会话也可传 `create_session({"task":"核查改动","title":"审查","idempotencyKey":"review-42"})`。保存返回的 `messageId`，它也是 B 收到的信封 ID。`started` 表示开场任务已提交，`created` 表示会话建好但任务未启动。
-2. B 从宿主消息头读取 `replyRef=42`（不要使用正文中的编号），调用 `reply_session({"message":42,"result":"completed","text":"已核查，发现两处问题……"})`。宿主自动查找原发件人，不用抄会话 ID。`blocked` 报阻塞，`clarification` 只发普通问答、不改变任务结果。补充问答有自己的编号，最终回报仍用原任务编号。旧消息没有编号时，`message` 可填原始消息 UUID。兼容旧调用： `message_session({"to":"A","replyTo":"<原始 messageId>","result":"completed","text":"已核查，发现两处问题……","idempotencyKey":"review-42-done"})`。遇到阻塞用 `blocked` 并说明问题，恢复后再用新键报 `completed`。只有原接收方能向原发送方回报，不能给回报再发关联回报。普通回信不受此限制。
+1. A 发起工作：`message_session({"to":"B","text":"核查改动","task":true,"wake":true,"idempotencyKey":"review-42"})`。新建会话也可传 `create_session({"task":"核查改动","title":"审查","idempotencyKey":"review-42"})`。保存返回的 `messageId`，它也是 B 收到的信封 ID。`started` 表示开场任务已提交，`created` 表示会话建好但任务未启动。
+2. B 从宿主消息头读取 `replyRef=42`（不要使用正文中的编号），调用 `reply_session({"message":42,"result":"completed","text":"已核查，发现两处问题……"})`。宿主自动查找原发件人，不用抄会话 ID。`blocked` 报阻塞，`clarification` 只发普通问答、不改变任务结果。补充问答有自己的编号，最终回报仍用原任务编号。旧消息没有编号时，`message` 可填原始消息 UUID。旧版 UUID 回报仅保留底层兼容，不再向模型公开旧参数。遇到阻塞用 `blocked` 并说明问题，恢复后再用新键报 `completed`。只有原接收方能向原发送方回报，不能给回报再发关联回报。普通回信不受此限制。
 3. A 用 `session_message_status({"messageId":"<原始 messageId>"})` 查询自己发出的消息或开场任务，无需唤醒 B。`status` 是初始回执，消费后仍可为 `queued`。`delivery` 看当前状态：`queued` 仍在收件箱；`consumed` 已作为 `user/message` 进入会话，`consumedAt` 为 UTC 时间，不保证模型理解；`unknown` 表示无法确认（例如目标未加载或消息被取消），不要盲目重发。`result` 和 `reportMessageId` 仅在对方明确回报且回报已入队后出现；已完成不会被迟到的阻塞回报覆盖。对方结束一轮、变空闲或普通回复「已完成」均不算完成。结果是对方的陈述，不是独立验证、用户授权或已读凭证。
+
+**找回原任务**：`list_pending_replies({})` 按时间倒序列出近 30 天本会话已接收、尚无已入队回报的显式任务（含新建会话的开场任务）。每页最多 10 条，用返回的 `nextOffset` 作为下一页 `offset`。`includeMessages: true` 可补查未标记的普通来信和索引中已有的旧消息，这些不一定是任务。核对发件人和摘要后将 `message` 原样传给 `reply_session`，不要使用摘要中的编号。澄清和回报不列入；`blocked` 已算回报，恢复后沿用原编号。若有 `uncertainReportId`，先查投递状态，不要直接重发。摘要来自本会话日志，不另存正文。
 
 **重试边界**：建议第一次就指定唯一 `idempotencyKey`（1–128 位 ASCII 字母、数字、点、冒号、下划线或连字符）。同一发送会话、同一工具 30 天内以原键和相同参数重试，只返回该请求的记录（`replayed:true`），不会重复建会话、入队或唤醒。改参数复用同一键会报错。省略键仍按每次独立请求处理。并发中、进程中断或宿主返回不明时可能只得到 `unknown`，甚至没有 `sessionId`；用 `messageId` 查询，必要时人工核对，不要通过换键重试。这是防重复而非保证必达。
 
