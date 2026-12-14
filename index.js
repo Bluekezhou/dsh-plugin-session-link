@@ -3,6 +3,7 @@ import { createReceipts } from './receipts.mjs'
 import { join } from 'node:path'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { createManageStore } from './manage-store.mjs'
+import { autoArchive, delays } from './auto-archive.mjs'
 
 const object = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false })
 const str = { type: 'string' }
@@ -525,12 +526,23 @@ export default class SessionLink extends TypertRemoteService {
     super(ctx, 'sessionLink')
     this.manage = createManageStore(join(ctx.profileContext.dir, 'session-link'))
     this.refreshTools = install(ctx, { manage: this.manage, receipts: createReceipts(join(ctx.profileContext.dir, 'session-link')) })
-    for (const name of ['manageState', 'setManage']) {
+    this.archivePolicy = autoArchive(ctx, join(ctx.profileContext.dir, 'session-link'), mainSession)
+    for (const name of ['manageState', 'setManage', 'archiveState', 'setArchiveDelay']) {
       Remote(SessionLink.prototype[name], { kind: 'method', name, static: false, private: false, addInitializer: init => init.call(this) })
     }
   }
   owner(action) {
     if (this.ctx.invocation?.peer?.principal?.kind !== 'owner') throw new RemoteError('remote-access/denied', 'Only the owner can change session management.', { action: `sessionLink/${action}`, reason: 'owner-only' })
+  }
+  async archiveState() {
+    this.owner('archiveState')
+    return this.archivePolicy.state()
+  }
+  async setArchiveDelay(minutes) {
+    this.owner('setArchiveDelay')
+    if (!delays.includes(minutes)) throw new RemoteError('gateway/bad-request', 'Invalid archive delay.', {})
+    try { return this.archivePolicy.set(minutes) }
+    catch { throw new RemoteError('gateway/internal', 'Could not save automatic archiving.', {}) }
   }
   mainOnly(session) {
     const header = session?.header

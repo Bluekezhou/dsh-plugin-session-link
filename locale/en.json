@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session link",
-    "description": "Exchange text between main sessions on the same Host with list_sessions and message_session. Messages are queued by default; a wake starts an idle session but does not confirm reading. Switch on Session management in one session’s model menu to let its assistant also create a session with an opening task (create_session) and archive or restore sessions (archive_session / unarchive_session): its own creations directly, others only after your approval. The switch applies to that session only."
+    "description": "Exchange text between main sessions. Enable Session management in the model menu to create, archive and restore sessions; other sessions require approval. Scheduled session archiving is a separate profile-wide option, off by default, for fresh sessions whose first turn completes without tool errors."
   }
 }

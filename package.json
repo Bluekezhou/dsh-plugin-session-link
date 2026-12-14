@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-plugin-session-link",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "description": "Exchange messages between DeepSeek Harness sessions, and let sessions you switch on create, archive and restore sessions.",
@@ -12,6 +12,7 @@
   },
   "files": [
     "index.js",
+    "auto-archive.mjs",
     "manage-store.mjs",
     "receipts.mjs",
     "client.js",
@@ -28,6 +29,7 @@
       "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-ui-model-selection",
+        "@deepseek-ai/dsh-client-ui-settings-general",
         "@deepseek-ai/dsh-client-locale"
       ]
     }
