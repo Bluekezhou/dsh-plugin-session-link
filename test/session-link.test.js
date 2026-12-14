@@ -1,5 +1,8 @@
 import test from 'node:test'
+import { DatabaseSync } from 'node:sqlite'
+import { createHash, randomUUID } from 'node:crypto'
 import assert from 'node:assert/strict'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { install } from '../index.js'
 import SessionLink from '../index.js'
 import { createManageStore } from '../manage-store.mjs'
@@ -9,13 +12,26 @@ import { join } from 'node:path'
 
 import { createReceipts } from '../receipts.mjs'
 
+const basicTools = ['list_pending_replies', 'list_sessions', 'message_session', 'reply_session', 'session_message_status']
+const allTools = [...basicTools, 'create_session', 'archive_session', 'unarchive_session'].sort()
+
+function toolHost() {
+  const tools = new NativeToolRegistry(), hooks = new Map(), disposers = []
+  const host = {
+    effect(fn) { disposers.push(fn()) },
+    on(event, fn) { hooks.set(event, fn) },
+    tools: { include(registry) { disposers.push(tools.include(registry)) } },
+  }
+  return { host, tools, hooks, disposers }
+}
+
 function setup(receipts) {
   const agent = (id, header = {}) => ({ id, status: 'idle', session: { header }, inbox: [], starts: 0, steer(msg) { this.starts++; this.status = "running"; this.inbox.push(msg) }, inject(msg) { this.inbox.push(msg) } })
   const [a, b, c, child] = [agent('a'), agent('b'), agent('c'), agent('child', { origin: 'subagent' })]
-  const peers = [a, b, c, child], tools = new Map(), disposers = [], flushed = []
+  const peers = [a, b, c, child], flushed = []
+  const { host, tools, disposers } = toolHost()
   const ctx = {
-    effect(fn) { disposers.push(fn()) },
-    tools: { register(def, options) { tools.set(def.name, { ...def, ...options }); return () => tools.delete(def.name) } },
+    ...host,
     workspaceRegistry: { archivedSessionIds: [] },
     agents: { get: id => peers.find(a => a.id === id), list: () => peers },
     sessions: { async flush(s) { flushed.push(s); return true } },
@@ -31,8 +47,9 @@ test('pages addressable main sessions and cleans up tools', async () => {
   assert.deepEqual(await call('list_sessions', { limit: 1 }), { self: 'a', sessions: [{ id: 'b', status: 'idle', title: 'Build' }], total: 2, nextOffset: 1 })
   assert.deepEqual((await call('list_sessions', { offset: 1 })).sessions.map(s => s.id), ['c'])
   await assert.rejects(call('list_sessions', { limit: 101 }))
-  for (const tool of tools.values()) assert.equal(tool.when({ agent: child }), false)
-  disposers.forEach(close => close()); assert.equal(tools.size, 0)
+  assert.deepEqual(tools.getAll().map(d => d.name).sort(), allTools)
+  assert.deepEqual(tools.getAll(child), [])
+  disposers.forEach(close => close()); assert.deepEqual(tools.getAll(), [])
 })
 
 test('archive after discovery hides the peer before pagination and blocks both directions until restored', async () => {
@@ -135,42 +152,49 @@ function managed({ on = ['a'], approval = 'allowed-once' } = {}) {
     inject(msg) { this.inbox.push(msg) },
   })
   const a = agent('a', { cwd: '/w' }), b = agent('b'), child = agent('child', { origin: 'subagent' })
-  const peers = [a, b, child], tools = new Map(), titles = new Map(), archived = [], asks = [], created = []
+  const peers = [a, b, child], titles = new Map(), archived = [], asks = [], created = []
   let n = 0
+  const { host, tools, hooks } = toolHost()
   const cold = new Map()
+  function publish(agent) {
+    peers.push(agent)
+    hooks.get('agent/created')({ agent })
+    return agent
+  }
   const services = {
     agentPresets: { presetForSession: () => 'dispatcher', defaultId: 'default' },
     approval: { async request(req) { asks.push(req); return approval } },
     sessionController: {
-      async create(req) { const id = `new-${++n}`; created.push(req); peers.push(agent(id)); return { sessionId: id } },
-      async resolveAgent(id) { const found = peers.find(p => p.id === id) ?? cold.get(id); return found ? { agent: found } : { error: new Error('missing') } },
-      async list() { return { items: [...cold.keys()].map(id => ({ sessionId: id, projections: { values: { title: 'cold ' + id } } })) } },
+      async create(req) { const id = `new-${++n}`; created.push(req); publish(agent(id)); return { sessionId: id } },
+      async resolveAgent(id) { const found = peers.find(p => p.id === id) ?? (cold.has(id) && publish(cold.get(id))); return found ? { agent: found } : { error: new Error('missing') } },
+      async list() { return { items: [...cold.keys()].map(id => ({ ...cold.get(id).session.header, sessionId: id, projections: { values: { title: 'cold ' + id } } })) } },
     },
   }
   const ctx = {
-    effect(fn) { fn() },
+    ...host,
     get: name => services[name],
     llm: { async resolveCallConfig(selection) { return selection } },
-    tools: { register(def, options) { tools.set(def.name, { ...def, ...options }); return () => tools.delete(def.name) } },
     workspaceRegistry: { archivedSessionIds: archived, list: () => [{ id: 'ws1', path: '/w', sessionIds: ['a'] }], async resolveByPath(p) { return p === '/w' ? { id: 'ws1' } : undefined }, async archiveSession(id, opts) { archived.push(id); this.lastOpts = opts }, async unarchiveSession(id) { archived.splice(archived.indexOf(id), 1) } },
     agents: { get: id => peers.find(p => p.id === id), list: () => peers },
     sessions: { async flush() { return true } },
     sessionTitle: { get: s => titles.get(s), rename: (s, t) => titles.set(s, { title: t }) },
   }
   const enabled = new Set(on)
-  install(ctx, { manage: { has: id => enabled.has(id) } })
+  const manage = { has: id => enabled.has(id), set(id, value) { if (value) enabled.add(id); else enabled.delete(id) } }
+  const refreshTools = install(ctx, { manage })
   const call = (name, args, who = a) => tools.get(name).execute(args, { agent: who, signal: new AbortController().signal, callId: 'call-1' })
-  return { a, b, child, ctx, tools, titles, archived, asks, created, call, peers, cold, agent, enabled }
+  return { a, b, child, ctx, tools, titles, archived, asks, created, call, peers, cold, agent, enabled, hooks, manage, refreshTools }
 }
 
 test('session management tools appear only in main sessions the user switched on', () => {
   const m = managed()
   for (const name of ['create_session', 'archive_session', 'unarchive_session']) {
-    assert.equal(m.tools.get(name).when({ agent: m.a }), true)
-    assert.equal(m.tools.get(name).when({ agent: m.b }), false, 'not switched on')
-    assert.equal(m.tools.get(name).when({ agent: m.child }), false, 'subagent')
+    assert.ok(m.tools.get(name, m.a))
+    assert.equal(m.tools.get(name, m.b), undefined, 'not switched on')
+    assert.equal(m.tools.get(name, m.child), undefined, 'subagent')
   }
-  m.enabled.delete('a'); assert.equal(m.tools.get('create_session').when({ agent: m.a }), false, 'switching off takes effect at once')
+  m.enabled.delete('a'); m.refreshTools()
+  assert.equal(m.tools.get('create_session', m.a), undefined, 'switching off takes effect at once')
 })
 
 test('create_session starts a titled session in the caller workspace and preset, which can wake its creator', async () => {
@@ -276,6 +300,9 @@ test('archived sessions can be listed and restored: own creations directly, othe
   const denied = managed({ approval: 'rejected' }); denied.archived.push('b')
   await assert.rejects(denied.call('unarchive_session', { sessionId: 'b' }), /not approved/i)
   assert.deepEqual(denied.archived, ['b'])
+  m.archived.push('missing')
+  assert.deepEqual((await m.call('list_sessions', { archived: true })).sessions.map(s => s.id), ['b'])
+  await assert.rejects(m.call('unarchive_session', { sessionId: 'missing' }), /main sessions/)
   const off = managed({ on: [] })
   await assert.rejects(off.call('list_sessions', { archived: true }), /session management/)
 })
@@ -292,7 +319,7 @@ test('the switch persists per session, privately, and only the owner can read or
   assert.throws(() => store.set('../x', true))
 
   const proto = SessionLink.prototype
-  const self = (kind) => ({ manage: store, ctx: { invocation: { peer: { principal: { kind } } } }, owner: proto.owner, mainOnly: proto.mainOnly })
+  const self = (kind) => ({ manage: store, refreshTools() {}, ctx: { invocation: { peer: { principal: { kind } } } }, owner: proto.owner, mainOnly: proto.mainOnly })
   const main = { id: 's3', header: { id: 's3' } }, sub = { id: 'c', header: { id: 'c', origin: 'subagent' } }
   assert.deepEqual(await proto.manageState.call(self('owner'), main), { available: true, enabled: false })
   assert.deepEqual(await proto.setManage.call(self('owner'), main, true), { available: true, enabled: true })
@@ -584,4 +611,129 @@ test('clarification returns a new reference without completing the original task
   assert.equal((await call('session_message_status', { messageId })).result, undefined)
   await call('reply_session', { message, result: 'completed', text: 'done' }, b)
   assert.equal((await call('session_message_status', { messageId })).result, 'completed')
+})
+
+test('management is checked again after approvals and before task delivery', async () => {
+  for (const name of ['archive_session', 'unarchive_session']) {
+    const m = managed()
+    if (name === 'unarchive_session') m.archived.push('b')
+    const before = [...m.archived]
+    m.ctx.get('approval').request = async () => { m.enabled.clear(); return 'allowed-once' }
+    await assert.rejects(m.call(name, { sessionId: 'b' }), /switched off/)
+    assert.deepEqual(m.archived, before)
+  }
+  const m = managed()
+  const controller = m.ctx.get('sessionController'), resolve = controller.resolveAgent
+  controller.resolveAgent = id => { m.enabled.clear(); return resolve(id) }
+  const result = await m.call('create_session', { task: 't', title: 'title' })
+  assert.equal(result.status, 'created')
+  assert.deepEqual(m.ctx.agents.get(result.sessionId).inbox, [])
+})
+
+test('rc registry updates existing and new Agents; stale definitions cannot grant rights', async () => {
+  const m = managed()
+  const { hooks, tools: registry, manage, refreshTools } = m
+  const names = agent => registry.getAll(agent).map(d => d.name).sort()
+  assert.deepEqual(names(m.a), allTools)
+  assert.deepEqual(names(m.b), basicTools)
+  assert.deepEqual(names(m.child), [])
+  const captured = registry.get('archive_session', m.a)
+  const owner = Object.assign(Object.create(SessionLink.prototype), { manage, refreshTools, owner() {} })
+  await owner.setManage(m.a.session, false)
+  assert.deepEqual(names(m.a), basicTools)
+  await assert.rejects(captured.execute({sessionId:'b'}, {agent:m.a,signal:new AbortController().signal}), /switched off/)
+  for (const header of [{origin:'side'}, {origin:'rewind'}, {delegationDepth:1}]) {
+    const other = m.agent('new', header)
+    hooks.get('agent/created')({agent:other})
+    assert.deepEqual(names(other), [])
+    await assert.rejects(owner.setManage(other.session, true), /main sessions/)
+  }
+  const added = m.agent('added'); m.peers.push(added)
+  hooks.get('agent/created')({agent:added})
+  assert.deepEqual(names(added), basicTools)
+  await owner.setManage(added.session, true)
+  assert.deepEqual(names(added), allTools)
+  m.archived.push(added.id)
+  hooks.get('agent/pre-step')({agent:added}, () => {})
+  assert.deepEqual(names(added), [])
+  m.archived.pop()
+  hooks.get('agent-preset/selected')(added.id)
+  assert.deepEqual(names(added), allTools)
+  hooks.get('agent/disposed')({agent:added})
+  assert.deepEqual(names(added), [])
+})
+
+test('upgrading a pre-ref database preserves UUIDs, retries, tasks and reports across reopen', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'session-link-legacy-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'receipts.sqlite')
+  const old = new DatabaseSync(file)
+  const [legacy, task, done, report] = Array.from({ length: 4 }, () => randomUUID())
+  const args = { idempotencyKey: 'old-key', text: 'old text', to: 'b' }
+  const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+  const historical = "SELECT * FROM receipts WHERE created=1 ORDER BY rowid"
+  let before
+  try {
+    old.exec(`CREATE TABLE receipts (
+      id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT, kind TEXT NOT NULL,
+      retry TEXT, fingerprint TEXT NOT NULL, created INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'unknown', checkpoint TEXT, wake INTEGER,
+      reply_to TEXT, result TEXT, UNIQUE(sender, kind, retry));
+      CREATE INDEX receipts_age ON receipts(created);
+      CREATE INDEX receipts_reply ON receipts(reply_to);`)
+    const insert = old.prepare("INSERT INTO receipts VALUES(?,?,?,?,?,?,1,?,'flushed',0,?,?)")
+    insert.run(legacy, 'a', 'b', 'relay', hash(args.idempotencyKey), hash(Object.entries(args)), 'queued', null, null)
+    insert.run(task, 'a', 'b', 'spawn', null, hash('task'), 'started', null, null)
+    insert.run(done, 'a', 'b', 'relay', null, hash('finished'), 'queued', null, null)
+    insert.run(report, 'b', 'a', 'relay', null, hash('report'), 'queued', done, 'completed')
+    before = old.prepare(historical).all()
+  } finally { old.close() }
+  const open = () => createReceipts(dir, () => 2)
+  const { call, b, disposers } = setup(open())
+  b.session.ownEvents = () => [legacy, task, done].map(id => ({ type: 'user/message', time: 1,
+    data: { id, source: { kind: 'session-link', form: id === task ? 'spawn' : 'relay', from: 'a' } } }))
+  let fresh, ref, reply
+  try {
+    const retry = await call('message_session', args)
+    assert.equal(retry.messageId, legacy); assert.equal(retry.replayed, true); assert.equal(b.inbox.length, 0)
+    const pending = async includeMessages => (await call('list_pending_replies', { includeMessages }, b)).items.map(i => [i.message, i.category])
+    assert.deepEqual(await pending(false), [[task, 'task']])
+    assert.deepEqual(await pending(true), [[task, 'task'], [legacy, 'legacy']])
+    reply = await call('reply_session', { message: legacy, result: 'blocked', text: 'missing input' }, b)
+    assert.deepEqual(await pending(true), [[task, 'task']])
+    fresh = await call('message_session', { to: 'b', text: 'new', task: true })
+    ref = refOf(b.inbox[0])
+  } finally { disposers.forEach(close => close()) }
+  const next = open()
+  try {
+    assert.equal(next.status('a', done).reportMessageId, report)
+    assert.equal(next.status('a', done).result, 'completed')
+    assert.equal(next.status('a', legacy).reportMessageId, reply.messageId)
+    assert.equal(next.incoming('b', ref).id, fresh.messageId)
+    assert.throws(() => next.incoming('c', legacy), /original messageId/)
+  } finally { next.close() }
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    assert.deepEqual(db.prepare(historical).all(), before)
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+  } finally { db.close() }
+})
+
+test('lost, derived or archived targets cannot receive opening tasks or bypass restore checks', async () => {
+  const m = managed()
+  const controller = m.ctx.get('sessionController'), resolve = controller.resolveAgent
+  controller.resolveAgent = async id => { m.archived.push(id); return resolve(id) }
+  const result = await m.call('create_session', { title: 'test', task: 'test' })
+  assert.equal(result.status, 'created')
+  assert.deepEqual(m.ctx.agents.get(result.sessionId).inbox, [])
+  controller.resolveAgent = resolve
+  m.peers.pop()
+  await assert.rejects(m.call('unarchive_session', { sessionId: result.sessionId }), /main sessions/)
+  m.cold.set('side', m.agent('side', { origin: 'side' })); m.archived.push('side')
+  assert.deepEqual((await m.call('list_sessions', { archived: true })).sessions, [])
+  await assert.rejects(m.call('unarchive_session', { sessionId: 'side' }), /main sessions/)
+  m.archived.push('b')
+  m.ctx.get('approval').request = async () => { m.peers.splice(m.peers.indexOf(m.b), 1); return 'allowed-once' }
+  await assert.rejects(m.call('unarchive_session', { sessionId: 'b' }), /target changed/)
+  assert.deepEqual(m.archived, [result.sessionId, 'side', 'b'])
 })

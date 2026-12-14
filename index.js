@@ -1,3 +1,4 @@
+import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { createReceipts } from './receipts.mjs'
 import { join } from 'node:path'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
@@ -9,7 +10,8 @@ const int = { type: 'integer' }
 const retryKey = { ...str, pattern: '^[A-Za-z0-9_.:-]{1,128}$', description: 'Use a unique key for each logical request. Repeat the same key and arguments on retry for up to 30 days.' }
 const receiptFields = { status: str, messageId: str, wakeRequested: { type: 'boolean' }, checkpoint: str, note: str }
 const output = schema => ({ schema, render: (_, value) => [{ type: 'text', text: JSON.stringify(value) }] })
-const isMain = agent => agent?.session?.header && agent.session.header.origin !== 'subagent' && !(agent.session.header.delegationDepth > 0)
+const mainSession = session => !!session?.header && session.header.origin === undefined && (session.header.delegationDepth ?? 0) === 0
+const isMain = agent => mainSession(agent?.session)
 
 // Host guidance stays outside the peer-controlled JSON body, on one header line.
 const relayHeader = [
@@ -84,7 +86,14 @@ export function install(ctx, { manage, receipts = createReceipts() }) {
     }
     return contacts.get(session)
   }
-  const register = definition => ctx.effect(() => ctx.tools.register(definition, { when: ({ agent }) => Boolean(isMain(agent)) }))
+  // Include at host scope: a preset's restrict() must still mask these tools.
+  const registry = new AgentToolRegistry()
+  const entries = []
+  function contribute(definition, condition) {
+    registry.register(definition)
+    entries.push({ name: definition.name, condition })
+  }
+  const register = definition => contribute(definition, () => true)
   register({
     name: 'list_sessions',
     description: 'List other live main sessions on this DSH host. Address a session using its exact id, not its title. With archived: true (only where session management is enabled), list archived main sessions instead, for unarchive_session.',
@@ -97,6 +106,7 @@ export function install(ctx, { manage, receipts = createReceipts() }) {
       if (wantArchived) {
         if (!canManage(self)) throw new Error('Listing archived sessions needs session management, which the user has not switched on for this session.')
         const rows = await archivedRows(self.id)
+        managed(exec)
         const sessions = rows.slice(offset, offset + limit)
         return { self: self.id, sessions, total: rows.length, ...(offset + limit < rows.length ? { nextOffset: offset + limit } : {}) }
       }
@@ -244,7 +254,7 @@ export function install(ctx, { manage, receipts = createReceipts() }) {
 
   // ---- Session management: create, archive and restore, per session as switched by the user. ----
   const canManage = agent => Boolean(isMain(agent)) && manage.has(agent.id)
-  const registerManaged = definition => ctx.effect(() => ctx.tools.register(definition, { when: ({ agent }) => canManage(agent) }))
+  const registerManaged = definition => contribute(definition, canManage)
   // Creator relations are kept in memory and recovered from the created session's own inbox after restart.
   const spawnedBy = new Map()
   const creatorOf = agent => {
@@ -291,7 +301,7 @@ export function install(ctx, { manage, receipts = createReceipts() }) {
     } catch {}
     return ids.flatMap(id => {
       const live = ctx.agents.get(id), item = cold.get(id)
-      if (live ? !isMain(live) : item?.origin === 'subagent') return []
+      if (live ? !isMain(live) : !mainSession({ header: item })) return []
       const title = (live && ctx.sessionTitle.get(live.session)?.title) || item?.projections?.values?.title
       return [{ id, status: 'archived', ...(title ? { title: String(title).slice(0, 160) } : {}) }]
     })
@@ -363,6 +373,13 @@ export function install(ctx, { manage, receipts = createReceipts() }) {
       catch { return receipts.finish({ status: 'created', messageId, sessionId, note: 'Session created but not started. Do not create again.' }) }
       if ('error' in resolved) return receipts.finish({ status: 'created', messageId, sessionId, note: `Session created but could not be started: ${resolved.error?.message ?? 'unknown error'}. Do not create it again.` })
       const target = resolved.agent
+      // Creation already happened, but a revoked grant cannot start the task.
+      try { managed(exec) } catch {
+        return receipts.finish({ status: 'created', messageId, sessionId, note: 'Authorization expired; task not sent.' })
+      }
+      if (!isMain(target) || target.id !== sessionId || ctx.agents.get(sessionId) !== target || ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)) {
+        return receipts.finish({ status: 'created', messageId, sessionId, note: 'Created session is no longer an active main session. Task not sent.' })
+      }
       // controller.selectModel also writes the profile default. Only change this session.
       try {
         target.model.select(selection)
@@ -410,7 +427,8 @@ export function install(ctx, { manage, receipts = createReceipts() }) {
           label => ({ en: `Archive session ${label}${stop ? ' and stop its running work' : ''}?`, zh: `归档会话 ${label}${stop ? '，并停止它正在进行的工作' : ''}？` }))
         approval = 'user'
       }
-      exec.signal.throwIfAborted()
+      managed(exec)
+      if (ctx.agents.get(sessionId) !== target || !isMain(target)) throw new Error('Archive target changed.')
       await ctx.workspaceRegistry.archiveSession(sessionId, stop ? { stopActivity: true } : {})
       return { status: 'archived', sessionId, approval }
     },
@@ -431,18 +449,16 @@ export function install(ctx, { manage, receipts = createReceipts() }) {
         throw new Error('No archived session has this id. Use list_sessions with archived: true.')
       }
       // Who created it: the in-memory record, else the host-written spawn source in its own inbox,
-      // which needs the session loaded. A session that cannot be loaded is treated as someone else's.
-      let target = ctx.agents.get(sessionId), creator = spawnedBy.get(sessionId)
-      if (creator === undefined) {
-        if (!target) {
-          try {
-            const resolved = await ctx.get?.('sessionController')?.resolveAgent?.(sessionId)
-            if (resolved && !('error' in resolved)) target = resolved.agent
-          } catch {}
-        }
-        if (target && !isMain(target)) throw new Error('Only main sessions can be restored here.')
-        creator = target ? creatorOf(target) : undefined
+      // which needs the session loaded. Never restore an unverified session.
+      let target = ctx.agents.get(sessionId)
+      if (!target) {
+        try {
+          const resolved = await ctx.get?.('sessionController')?.resolveAgent?.(sessionId)
+          if (resolved && !('error' in resolved)) target = resolved.agent
+        } catch {}
       }
+      if (!isMain(target) || target.id !== sessionId || ctx.agents.get(sessionId) !== target) throw new Error('Only main sessions can be restored here.')
+      const creator = creatorOf(target)
       let approval = 'creator'
       if (creator !== self.id) {
         const title = target && ctx.sessionTitle.get(target.session)?.title?.slice(0, 120)
@@ -450,11 +466,28 @@ export function install(ctx, { manage, receipts = createReceipts() }) {
           label => ({ en: `Restore archived session ${label}?`, zh: `恢复已归档的会话 ${label}？` }))
         approval = 'user'
       }
-      exec.signal.throwIfAborted()
+      managed(exec)
+      const current = ctx.agents.get(sessionId)
+      if (current !== target || !isMain(current)) throw new Error('Restore target changed.')
       await ctx.workspaceRegistry.unarchiveSession(sessionId)
       return { status: 'unarchived', sessionId, approval }
     },
   })
+
+  const sync = agent => {
+    if (!agent) return
+    const active = isMain(agent) && !ctx.workspaceRegistry.archivedSessionIds.includes(agent.id)
+    registry.set(agent, active ? entries.filter(entry => entry.condition(agent)).map(entry => entry.name) : [])
+  }
+  const refresh = () => ctx.agents.list().forEach(sync)
+  ctx.on('agent/created', ({ agent }) => sync(agent), { global: true })
+  ctx.on('agent/disposed', ({ agent }) => registry.set(agent, []), { global: true })
+  ctx.on('agent-preset/selected', id => sync(ctx.agents.get(id)), { global: true })
+  // Archive status can change outside Session Link.
+  ctx.on('agent/pre-step', ({ agent }, next) => { sync(agent); return next() }, { global: true })
+  refresh()
+  ctx.tools.include(registry)
+  return refresh
 }
 
 /** Host service: the tools plus the owner-only Remote API behind the per-session switch. */
@@ -463,7 +496,7 @@ export default class SessionLink extends TypertRemoteService {
   constructor(ctx) {
     super(ctx, 'sessionLink')
     this.manage = createManageStore(join(ctx.profileContext.dir, 'session-link'))
-    install(ctx, { manage: this.manage, receipts: createReceipts(join(ctx.profileContext.dir, 'session-link')) })
+    this.refreshTools = install(ctx, { manage: this.manage, receipts: createReceipts(join(ctx.profileContext.dir, 'session-link')) })
     for (const name of ['manageState', 'setManage']) {
       Remote(SessionLink.prototype[name], { kind: 'method', name, static: false, private: false, addInitializer: init => init.call(this) })
     }
@@ -473,14 +506,14 @@ export default class SessionLink extends TypertRemoteService {
   }
   mainOnly(session) {
     const header = session?.header
-    if (!header || header.origin === 'subagent' || header.delegationDepth > 0) throw new RemoteError('gateway/bad-request', 'Session management applies to main sessions only.', {})
+    if (!mainSession(session)) throw new RemoteError('gateway/bad-request', 'Session management applies to main sessions only.', {})
     return header.id ?? session.id
   }
   /** Whether session management is on for one main session. */
   async manageState(session) {
     this.owner('manageState')
     const header = session?.header
-    const available = !!header && header.origin !== 'subagent' && !(header.delegationDepth > 0)
+    const available = mainSession(session)
     return { available, enabled: available && this.manage.has(header.id ?? session.id) }
   }
   /** Switch session management for one main session; takes effect at its next model step. */
@@ -488,7 +521,9 @@ export default class SessionLink extends TypertRemoteService {
     this.owner('setManage')
     if (typeof enabled !== 'boolean') throw new RemoteError('gateway/bad-request', 'enabled must be a boolean.', {})
     const id = this.mainOnly(session)
-    try { return { available: true, enabled: this.manage.set(id, enabled) } }
+    try { this.manage.set(id, enabled) }
     catch { throw new RemoteError('gateway/internal', 'Could not save the session management switch.', {}) }
+    this.refreshTools() // A capped store may evict another session, too.
+    return { available: true, enabled }
   }
 }
