@@ -12,7 +12,7 @@ import { join } from 'node:path'
 
 import { createReceipts } from '../receipts.mjs'
 
-const basicTools = ['list_pending_replies', 'list_sessions', 'message_session', 'reply_session', 'session_message_status']
+const basicTools = ['get_session', 'list_pending_replies', 'list_session_tasks', 'list_sessions', 'message_session', 'reply_session', 'session_message_status']
 const allTools = [...basicTools, 'create_session', 'archive_session', 'unarchive_session'].sort()
 
 function toolHost() {
@@ -32,7 +32,7 @@ function setup(receipts) {
   const { host, tools, disposers } = toolHost()
   const ctx = {
     ...host,
-    workspaceRegistry: { archivedSessionIds: [] },
+    workspaceRegistry: { archivedSessionIds: [], list: () => [{ id: 'ws', sessionIds: ['a', 'b', 'c'] }] },
     agents: { get: id => peers.find(a => a.id === id), list: () => peers },
     sessions: { async flush(s) { flushed.push(s); return true } },
     sessionTitle: { get: session => session === b.session ? { title: 'Build' } : undefined },
@@ -44,7 +44,7 @@ function setup(receipts) {
 
 test('pages addressable main sessions and cleans up tools', async () => {
   const { call, tools, child, disposers } = setup()
-  assert.deepEqual(await call('list_sessions', { limit: 1 }), { self: 'a', sessions: [{ id: 'b', status: 'idle', title: 'Build' }], total: 2, nextOffset: 1 })
+  assert.deepEqual(await call('list_sessions', { limit: 1 }), { self: 'a', sessions: [{ id: 'b', status: 'idle', title: 'Build', origin: 'unknown' }], total: 2, nextOffset: 1 })
   assert.deepEqual((await call('list_sessions', { offset: 1 })).sessions.map(s => s.id), ['c'])
   await assert.rejects(call('list_sessions', { limit: 101 }))
   assert.deepEqual(tools.getAll().map(d => d.name).sort(), allTools)
@@ -56,7 +56,7 @@ test('archive after discovery hides the peer before pagination and blocks both d
   const { call, ctx, a, b, flushed } = setup()
   const { sessions: [peer] } = await call('list_sessions', { limit: 1 })
   ctx.workspaceRegistry.archivedSessionIds = [peer.id]
-  assert.deepEqual(await call('list_sessions', { limit: 1 }), { self: 'a', total: 1, sessions: [{ id: 'c', status: 'idle' }] })
+  assert.deepEqual(await call('list_sessions', { limit: 1 }), { self: 'a', total: 1, sessions: [{ id: 'c', status: 'idle', origin: 'unknown' }] })
   await assert.rejects(call('message_session', { to: peer.id, text: 'stale id' }), /archived/i)
   await assert.rejects(call('message_session', { to: a.id, text: 'outbound' }, b), /archived/i)
   assert.equal(a.inbox.length + b.inbox.length + flushed.length, 0)
@@ -136,7 +136,7 @@ test('restored own inbox history restores the direction without trusting body te
   assert.equal((await call('message_session',{to:a.id,text:'update'},b)).wakeRequested,true);
 });
 
-function managed({ on = ['a'], approval = 'allowed-once' } = {}) {
+function managed({ on = ['a'], approval = 'allowed-once', archivePolicy } = {}) {
   const agent = (id, header = {}) => ({
     id, status: 'idle', session: { id, header, events: [], ownEvents() { return this.events } }, inbox: [],
     model: {
@@ -182,10 +182,82 @@ function managed({ on = ['a'], approval = 'allowed-once' } = {}) {
   }
   const enabled = new Set(on)
   const manage = { has: id => enabled.has(id), set(id, value) { if (value) enabled.add(id); else enabled.delete(id) } }
-  const refreshTools = install(ctx, { manage })
+  const refreshTools = install(ctx, { manage, archivePolicy })
   const call = (name, args, who = a) => tools.get(name).execute(args, { agent: who, signal: new AbortController().signal, callId: 'call-1' })
   return { a, b, child, ctx, tools, titles, archived, asks, created, call, peers, cold, agent, enabled, hooks, manage, refreshTools }
 }
+
+test('filters before pagination, restricts cross-workspace details and never wakes on read', async () => {
+  const { call, b, ctx } = setup()
+  b.session.seq = 1
+  b.session.readEvents = async () => [{ type: 'user/message', data: { source: { kind: 'schedule' } } }]
+  const filter = { query: 'BUILD', origin: 'schedule', status: 'idle', limit: 1 }
+  assert.equal((await call('list_sessions', filter)).total, 1)
+  assert.equal((await call('get_session', { sessionId: 'b' })).origin, 'schedule')
+  ctx.workspaceRegistry.list = () => []
+  assert.equal((await call('list_sessions', filter)).total, 0)
+  assert.equal((await call('list_sessions', {})).sessions[0].origin, undefined)
+  await assert.rejects(call('get_session', { sessionId: 'b' }), /workspace/)
+  await assert.rejects(call('message_session', { to: 'b', text: 'x' }), /approval/)
+  assert.equal(b.starts, 0)
+  assert.deepEqual(b.inbox, [])
+})
+
+test('new tasks wake by default, queue and legacy flags preserve intent and retry keys', async () => {
+  const { b, call } = setup()
+  const send = args => call('message_session', { to: 'b', text: 'review', ...args })
+  assert.equal((await send({ task: true })).wakeRequested, false)
+  assert.equal((await send({ kind: 'task', delivery: 'queue' })).wakeRequested, false)
+  const sent = await send({ kind: 'task', idempotencyKey: 'review' })
+  assert.equal(sent.wakeRequested, true)
+  assert.equal((await send({ task: true, wake: true, idempotencyKey: 'review' })).messageId, sent.messageId)
+  assert.equal(b.starts, 1)
+  const tasks = await call('list_session_tasks', { direction: 'outgoing', status: 'pending' })
+  assert.equal(tasks.total, 3)
+  for (const args of [{ kind: 'task', task: true }, { delivery: 'wake', wake: false }, { kind: 'other' }, { delivery: 'later' }]) await assert.rejects(send(args))
+  assert.equal(b.inbox.length, 3)
+})
+
+test('cross-workspace approvals apply to silent sends, wake and creation; recheck after approval', async () => {
+  const m = managed({ approval: 'rejected' })
+  for (const delivery of ['queue', 'wake']) await assert.rejects(m.call('message_session', { to: 'b', text: 'x', delivery }), /Not approved/)
+  await assert.rejects(m.call('create_session', { cwd: '/outside', task: 'x', title: 't' }), /Not approved/)
+  assert.equal(m.created.length, 0)
+  m.ctx.get('approval').request = async () => { m.archived.push('b'); return 'allowed-once' }
+  await assert.rejects(m.call('message_session', { to: 'b', text: 'x' }), /changed/)
+  assert.equal(m.b.inbox.length, 0)
+})
+
+test('only authorized callers can inspect cold and archived automatic decisions without waking peers', async () => {
+  const decision = { state: 'scheduled', delayMinutes: 30, enabled: true, updatedAt: new Date().toISOString() }
+  const m = managed({ archivePolicy: { describe: () => decision } })
+  const inspect = who => m.call('get_session', { sessionId: 'cold' }, who)
+  m.cold.set('cold', m.agent('cold'))
+  await assert.rejects(inspect(m.b))
+  assert.equal((await inspect(m.a)).status, 'unloaded')
+  m.archived.push('cold')
+  await assert.rejects(inspect(m.b))
+  assert.deepEqual((await inspect(m.a)).autoArchive, decision)
+  assert.equal(m.ctx.agents.get('cold'), undefined)
+})
+
+test('opt-in previews match only the original task; reply delivery respects queue', async () => {
+  const { a, b, call } = setup()
+  await call('message_session', { to: 'b', kind: 'task', text: 'x'.repeat(300) })
+  const message = b.inbox[0]
+  Object.assign(b.session, { seq: 1, readEvents: async () => [{ type: 'user/message', data: message }] })
+  const list = async (who, includePreview) => (await call('list_session_tasks', { direction: who === b ? 'incoming' : 'outgoing', includePreview }, who)).items[0]
+  for (const who of [a, b]) {
+    assert.equal((await list(who, false)).preview, undefined)
+    assert.equal((await list(who, true)).preview, 'x'.repeat(159) + '…')
+  }
+  message.content[0].text = message.content[0].text.replace('"to":"b"', '"to":"c"')
+  assert.equal((await list(a, true)).preview, undefined)
+  const { replyRef } = await list(b, true)
+  const report = await call('reply_session', { replyRef, result: 'completed', text: 'done', delivery: 'queue' }, b)
+  assert.equal(report.wakeRequested, false)
+  assert.equal((await list(a, false)).status, 'completed')
+})
 
 test('session management tools appear only in main sessions the user switched on', () => {
   const m = managed()
@@ -502,7 +574,7 @@ test('an unavailable receipt store fails before any peer delivery', async () => 
 
 test('new message schema hides legacy reports and rejects mixed short refs without delivery', async () => {
   const { tools, call, b } = setup()
-  assert.deepEqual(Object.keys(tools.get('message_session').parameters.properties).sort(), ['idempotencyKey', 'task', 'text', 'to', 'wake'])
+  assert.deepEqual(Object.keys(tools.get('message_session').parameters.properties).sort(), ['delivery', 'idempotencyKey', 'kind', 'task', 'text', 'to', 'wake'])
   const send = extra => call('message_session', { to: 'b', text: 'done', ...extra })
   await assert.rejects(send({ replyTo: '10', result: 'completed' }), /Short refs.*reply_session/)
   await assert.rejects(send({ result: 'completed' }), /Missing original/)

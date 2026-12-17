@@ -129,5 +129,26 @@ export function createReceipts(dir, now = Date.now) {
         AND NOT EXISTS (SELECT 1 FROM receipts p WHERE p.reply_to=r.id AND p.status='queued')
       ORDER BY r.created DESC,r.rowid DESC`).all(recipient, now() - ttl, Number(includeMessages))
   }
-  return { prior, reserve, finish, status, incoming, pending, ensureRef, close() { closed = true; db?.close(); db = undefined } }
+  function tasks(self, direction, peer, status) {
+    const inbound = direction === 'incoming'
+    // Scope to the caller before filtering by peer. As in status(), a confirmed
+    // completion supersedes blocked reports; an unknown send is not a result.
+    return open().prepare(`SELECT r.id,r.sender,r.recipient,r.kind,r.created,r.status,
+        p.id AS report,p.result,f.ref,
+        (SELECT u.id FROM receipts u WHERE u.reply_to=r.id AND u.status='unknown'
+          AND u.sender=r.recipient AND u.recipient=r.sender ORDER BY u.rowid DESC LIMIT 1) AS uncertain
+      FROM receipts r
+      LEFT JOIN reply_refs f ON f.message_id=r.id
+      LEFT JOIN receipts p ON p.id=(SELECT q.id FROM receipts q
+        WHERE q.reply_to=r.id AND q.sender=r.recipient AND q.recipient=r.sender AND q.status='queued'
+        ORDER BY (q.result='completed') DESC,q.rowid DESC LIMIT 1)
+      WHERE r.${inbound ? 'recipient' : 'sender'}=? AND r.created>? AND r.reply_to IS NULL
+        AND (? IS NULL OR r.${inbound ? 'sender' : 'recipient'}=?)
+        AND ((r.kind='spawn' AND r.status='started') OR (r.kind='relay' AND r.status='queued'
+          AND EXISTS (SELECT 1 FROM message_types WHERE message_id=r.id AND type='task')))
+        AND (? IS NULL OR coalesce(p.result,'pending')=?)
+      ORDER BY r.created DESC,r.rowid DESC`)
+      .all(self, now() - ttl, peer ?? null, peer ?? null, status ?? null, status ?? null)
+  }
+  return { prior, reserve, finish, status, incoming, pending, tasks, ensureRef, close() { closed = true; db?.close(); db = undefined } }
 }

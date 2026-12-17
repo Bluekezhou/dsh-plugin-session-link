@@ -4,15 +4,34 @@ import { join } from 'node:path'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { createManageStore } from './manage-store.mjs'
 import { autoArchive, delays } from './auto-archive.mjs'
+import { sessionSummary, sessionDetails, matchesSession } from './query.mjs'
+import { listSessionTasks } from './tasks.mjs'
 
 const object = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false })
 const str = { type: 'string' }
 const int = { type: 'integer' }
+const page = { offset: { ...int, minimum: 0 }, limit: { ...int, minimum: 1, maximum: 100, default: 25 } }
+const summaryFields = { id: str, title: str, status: str, origin: str, lastActivityAt: str, lastTurnResult: str }
+const archiveFields = object({ enabled: { type: 'boolean' }, delayMinutes: int, state: str, dueAt: str, endedAt: str, updatedAt: str, reason: str, scheduleId: str }, ['enabled', 'delayMinutes', 'state'])
+const deliveryOption = { ...str, enum: ['auto', 'wake', 'queue'], description: 'wake requests processing; queue never wakes; auto wakes idle previous senders. Do not combine with wake.' }
 const retryKey = { ...str, pattern: '^[A-Za-z0-9_.:-]{1,128}$', description: 'Use a unique key for each logical request. Repeat the same key and arguments on retry for up to 30 days.' }
 const receiptFields = { status: str, messageId: str, wakeRequested: { type: 'boolean' }, checkpoint: str, note: str }
 const output = schema => ({ schema, render: (_, value) => [{ type: 'text', text: JSON.stringify(value) }] })
 const mainSession = session => !!session?.header && session.header.origin === undefined && (session.header.delegationDepth ?? 0) === 0
 const isMain = agent => mainSession(agent?.session)
+
+// Normalize before hashing. Legacy task:true keeps its original auto-wake policy.
+function normalizeDelivery({ kind, delivery, ...args }) {
+  if (kind !== undefined) {
+    if (!['message', 'task'].includes(kind) || args.task !== undefined) throw new Error('Use kind (message or task) instead of task, not both.')
+    args.task = kind === 'task'
+  }
+  if (delivery !== undefined) {
+    if (!deliveryOption.enum.includes(delivery) || args.wake !== undefined) throw new Error('Use delivery (auto, wake or queue) instead of wake, not both.')
+    if (delivery !== 'auto') args.wake = delivery === 'wake'
+  } else if (kind === 'task' && args.wake === undefined) args.wake = true
+  return args
+}
 
 // Host guidance stays outside the peer-controlled JSON body, on one header line.
 const relayHeader = [
@@ -70,7 +89,7 @@ function caller(ctx, exec) {
  * Register the tools. Session management (create, archive, restore) is visible only to the main
  * sessions the user switched it on for in the Web UI; `manage.has(sessionId)` answers that.
  */
-export function install(ctx, { manage, receipts = createReceipts() }) {
+export function install(ctx, { manage, receipts = createReceipts(), archivePolicy }) {
   ctx.effect(() => () => receipts.close())
   // Direction matters: B may wake A by default only after A has sent to B.
   const contacts = new WeakMap()
@@ -95,41 +114,98 @@ export function install(ctx, { manage, receipts = createReceipts() }) {
     entries.push({ name: definition.name, condition })
   }
   const register = definition => contribute(definition, () => true)
+  const canManage = agent => Boolean(isMain(agent)) && manage.has(agent.id)
+  const workspaceOf = id => ctx.workspaceRegistry.list?.().find(w => w.sessionIds?.includes(id))
+  function sameWorkspace(a, b) {
+    const ws = workspaceOf(a.id)
+    return !!ws?.id && ws.sessionIds.includes(b.id)
+  }
+  const canInspect = (self, target) => self === target || canManage(self) || sameWorkspace(self, target)
+  const titleOf = agent => ctx.sessionTitle.get(agent.session)?.title?.slice(0, 160)
+  const brief = (agent, title) => ({ id: agent.id, status: agent.status, ...(title && { title }) })
   register({
     name: 'list_sessions',
-    description: 'List other live main sessions on this DSH host. Address a session using its exact id, not its title. With archived: true (only where session management is enabled), list archived main sessions instead, for unarchive_session.',
-    parameters: object({ offset: { ...int, minimum: 0 }, limit: { ...int, minimum: 1, maximum: 100, default: 25 }, archived: { type: 'boolean', description: 'List archived sessions instead of live ones. Requires session management to be switched on for this session.' } }),
-    output: output(object({ self: str, sessions: { type: 'array', items: object({ id: str, title: str, status: str }, ['id', 'status']) }, total: int, nextOffset: int }, ['self', 'sessions', 'total'])),
-    async execute({ offset = 0, limit = 25, archived: wantArchived = false }, exec) {
+    description: 'Find other live main sessions. Use exact ids. Outside your workspace only id, title and status are visible unless session management is on.',
+    parameters: object({ ...page, query: { ...str, maxLength: 160, description: 'Substring of title or id.' }, status: str, origin: { ...str, enum: ['schedule', 'session-link', 'user', 'unknown'] }, archived: { type: 'boolean', description: 'Archived instead of live; requires session management. No origin filter.' } }),
+    output: output(object({ self: str, sessions: { type: 'array', items: object(summaryFields, ['id', 'status']) }, total: int, nextOffset: int }, ['self', 'sessions', 'total'])),
+    async execute({ offset = 0, limit = 25, archived: wantArchived = false, query, status, origin }, exec) {
       const self = caller(ctx, exec)
       if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('Invalid page: offset >= 0 and limit 1..100 required.')
       if (typeof wantArchived !== 'boolean') throw new Error('archived must be a boolean.')
+      if ([query, status].some(v => v !== undefined && (typeof v !== 'string' || v.length > 160)) ||
+          (origin !== undefined && !['schedule', 'session-link', 'user', 'unknown'].includes(origin))) throw new Error('Invalid session filter.')
       if (wantArchived) {
         if (!canManage(self)) throw new Error('Listing archived sessions needs session management, which the user has not switched on for this session.')
-        const rows = await archivedRows(self.id)
+        if (origin !== undefined) throw new Error('Origin is only available for live sessions.')
+        const rows = (await archivedRows(self.id)).filter(row => matchesSession(row, { query, status }))
         managed(exec)
         const sessions = rows.slice(offset, offset + limit)
         return { self: self.id, sessions, total: rows.length, ...(offset + limit < rows.length ? { nextOffset: offset + limit } : {}) }
       }
-      const archived = new Set(ctx.workspaceRegistry.archivedSessionIds)
-      const peers = ctx.agents.list().filter(a => a !== self && isMain(a) && !archived.has(a.id))
-      const sessions = peers.slice(offset, offset + limit).map(a => {
-        const title = ctx.sessionTitle.get(a.session)?.title
-        return { id: a.id, status: a.status, ...(title ? { title: title.slice(0, 160) } : {}) }
-      })
-      return { self: self.id, sessions, total: peers.length, ...(offset + limit < peers.length ? { nextOffset: offset + limit } : {}) }
+      const sessions = []
+      let total = 0
+      for (const peer of ctx.agents.list()) {
+        if (peer === self || !isMain(peer) || ctx.workspaceRegistry.archivedSessionIds.includes(peer.id)) continue
+        const title = titleOf(peer)
+        let row = brief(peer, title)
+        if (!matchesSession(row, { query, status })) continue
+        const onPage = total >= offset && sessions.length < limit
+        if ((onPage || origin) && canInspect(self, peer)) {
+          row = await sessionSummary(peer, title)
+          caller(ctx, exec)
+          if (ctx.agents.get(peer.id) !== peer || ctx.workspaceRegistry.archivedSessionIds.includes(peer.id)) continue
+          if (!canInspect(self, peer)) row = brief(peer, title)
+        }
+        if (origin && row.origin !== origin) continue
+        if (onPage) sessions.push(row)
+        total++
+      }
+      if (!canManage(self) && sessions.some(row => row.origin && !workspaceOf(self.id)?.sessionIds.includes(row.id))) throw new Error('Session access changed. Retry the query.')
+      return { self: self.id, sessions, total, ...(offset + limit < total ? { nextOffset: offset + limit } : {}) }
+    },
+  })
+  register({
+    name: 'get_session',
+    description: 'Inspect a main session’s turn, inbox counts and automatic archive decision without waking it. Cross-workspace or archived details require session management. Cold archives have limited metadata.',
+    parameters: object({ sessionId: str }, ['sessionId']),
+    output: output(object({ ...summaryFields, createdAt: str, lastTurn: object({ turn: int, startedAt: str, endedAt: str, result: str, toolErrors: int }), inbox: object({ nextStep: int, nextTurn: int }), autoArchive: archiveFields }, ['id', 'status'])),
+    async execute({ sessionId }, exec) {
+      const self = caller(ctx, exec)
+      if (typeof sessionId !== 'string' || !sessionId) throw new Error('Expected exact sessionId.')
+      const archived = () => ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)
+      let row
+      if (archived()) {
+        managed(exec)
+        row = (await archivedRows(self.id)).find(r => r.id === sessionId)
+        managed(exec)
+        if (!row || !archived()) throw new Error('Archived main session unavailable.')
+      } else {
+        const peer = ctx.agents.get(sessionId)
+        // After a restart, an outstanding plan can outlive the loaded Agent.
+        // Expose only its recorded decision, not the cold transcript.
+        if (!peer && canManage(self)) {
+          const autoArchive = archivePolicy?.describe(sessionId)
+          if (autoArchive?.updatedAt) return { id: sessionId, status: 'unloaded', autoArchive }
+        }
+        if (!isMain(peer) || !canInspect(self, peer)) throw new Error('Expected a live main session in this workspace or enable session management.')
+        row = await sessionDetails(peer, titleOf(peer))
+        caller(ctx, exec)
+        if (ctx.agents.get(sessionId) !== peer || archived() || !canInspect(self, peer)) throw new Error('Session access changed.')
+      }
+      return { ...row, ...(archivePolicy && { autoArchive: archivePolicy.describe(sessionId) }) }
     },
   })
   register({
     name: 'message_session',
-    description: 'Send a new message or assign work. For replies use reply_session. queued means insertion only.',
+    description: 'Send to a live main session. Cross-workspace sends require one-time approval. queued means insertion only. For replies use reply_session.',
     parameters: object({
       to: { ...str, description: 'Exact live session id.' }, text: { ...str, description: 'Nonblank text, up to 16,384 UTF-16 code units.' },
-      wake: { type: 'boolean', description: 'Omit to wake only idle recipients who previously messaged you. False queues silently. True requests immediate processing.' },
-      idempotencyKey: retryKey, task: { type: 'boolean', description: 'Set true when assigning work that needs a completion or blocker report.' },
+      kind: { ...str, enum: ['message', 'task'], description: 'message (default) uses auto. task requests a result and defaults to wake.' },
+      delivery: deliveryOption, wake: { type: 'boolean', description: 'Legacy delivery flag.' },
+      idempotencyKey: retryKey, task: { type: 'boolean', description: 'Legacy task flag; defaults to auto delivery. Do not combine with kind.' },
     }, ['to', 'text']),
     output: output(object({ ...receiptFields, to: str, replayed: { type: 'boolean' } }, ['status', 'to', 'messageId'])),
-    execute: (args, exec) => send(args, exec),
+    async execute(args, exec) { return send(normalizeDelivery(args), exec) },
   })
   register({
     name: 'reply_session',
@@ -137,12 +213,13 @@ export function install(ctx, { manage, receipts = createReceipts() }) {
     parameters: object({
       replyRef: { ...int, minimum: 1, description: 'Host reference number from the header or list_pending_replies. Never put prose here.' },
       result: { ...str, enum: ['completed', 'blocked', 'clarification'], description: 'clarification sends a plain message without setting a task result.' },
-      text: { ...str, description: 'Entire reply body as a quoted JSON string. Put all prose here.' }, wake: { type: 'boolean' }, idempotencyKey: retryKey,
+      text: { ...str, description: 'Entire reply body as a quoted JSON string. Put all prose here.' }, delivery: deliveryOption, wake: { type: 'boolean' }, idempotencyKey: retryKey,
     }, ['replyRef', 'result', 'text']),
     output: output(object({ ...receiptFields, to: str, replayed: { type: 'boolean' } }, ['status', 'to', 'messageId'])),
     async execute({ replyRef, message, ...args }, exec) {
       const self = caller(ctx, exec)
-      if (Object.keys(args).some(k => !['text', 'result', 'wake', 'idempotencyKey'].includes(k))) throw new Error('reply_session derives to and replyTo automatically.')
+      if (Object.keys(args).some(k => !['text', 'result', 'delivery', 'wake', 'idempotencyKey'].includes(k))) throw new Error('reply_session derives to and replyTo automatically.')
+      args = normalizeDelivery(args)
       if (!['completed', 'blocked', 'clarification'].includes(args.result)) throw new Error('Set result to completed, blocked or clarification.')
       // Previously registered callers may still supply a numeric string or UUID.
       if (replyRef !== undefined && (message !== undefined || !Number.isSafeInteger(replyRef) || replyRef < 1)) {
@@ -185,12 +262,23 @@ export function install(ctx, { manage, receipts = createReceipts() }) {
       throw new Error(`${malformed ? 'Malformed session UUID (expected 8-4-4-4-12 digits).' : 'Target must be a different live main session.'} Copy the exact id from list_sessions or use reply_session for reports.`)
     }
     if (ctx.workspaceRegistry.archivedSessionIds.includes(to)) throw new Error('Target session is archived; message not queued.')
+    const wakeRequested = wake ?? (target.status === 'idle' && priorSenders(sender.session).has(to))
+    if (!sameWorkspace(sender, target)) {
+      const fromWorkspace = workspaceOf(sender.id)?.id, toWorkspace = workspaceOf(to)?.id
+      const label = `${titleOf(target) || ''} (${to})`
+      await askApproval(sender, exec, replyTo || clarificationOf ? 'reply_session' : 'message_session', label, name => ({
+        en: `Send across workspaces to ${name}${wakeRequested ? ' and request processing' : ' (queue only)'}?`,
+        zh: `跨工作区发送给 ${name}${wakeRequested ? ' 并请求立即处理' : '（仅入队）'}？`,
+      }))
+      caller(ctx, exec)
+      if (ctx.agents.get(to) !== target || !isMain(target) || ctx.workspaceRegistry.archivedSessionIds.includes(to) ||
+          fromWorkspace !== workspaceOf(sender.id)?.id || toWorkspace !== workspaceOf(to)?.id) throw new Error('Session or workspace changed; message not queued.')
+    }
     const reservation = receipts.reserve(sender.id, 'relay', args)
     if (reservation.replayed) return reservation
     const { messageId } = reservation
     const envelope = { from: sender.id, to, messageId, text, ...(replyTo && { replyTo, result }) }
     const message = { role: 'user', id: messageId, source: { kind: 'session-link', form: 'relay', from: sender.id }, content: [{ type: 'text', text: relayHeading(args, reservation.ref) + '\n' + JSON.stringify(envelope) }] }
-    const wakeRequested = wake ?? (target.status === 'idle' && priorSenders(sender.session).has(to))
     const inboxContacts = priorSenders(target.session)
     try {
       if (wakeRequested) target.steer(message)
@@ -207,6 +295,18 @@ export function install(ctx, { manage, receipts = createReceipts() }) {
     }
   }
 
+  register({
+    name: 'list_session_tasks',
+    description: 'List your assigned or received tasks from the last 30 days. pending means no explicit result, not necessarily running. Incoming replyRef is for reply_session. Check uncertainReportId before retrying.',
+    parameters: object({ direction: { ...str, enum: ['incoming', 'outgoing'] }, sessionId: { ...str, description: 'Filter by peer id.' }, status: { ...str, enum: ['pending', 'completed', 'blocked'] }, includePreview: { type: 'boolean', description: 'Include an untrusted task excerpt when available.' }, ...page }, ['direction']),
+    output: output(object({ items: { type: 'array', items: object({ messageId: str, sessionId: str, kind: str, createdAt: str, status: str, receiptStatus: str, delivery: str, replyRef: int, reportMessageId: str, uncertainReportId: str, preview: str }, ['messageId', 'sessionId', 'kind', 'createdAt', 'status', 'receiptStatus', 'delivery']) }, total: int, nextOffset: int }, ['items', 'total'])),
+    async execute(args, exec) {
+      const self = caller(ctx, exec)
+      const result = await listSessionTasks(receipts, self, args, id => ctx.agents.get(id))
+      caller(ctx, exec)
+      return result
+    },
+  })
   register({
     name: 'list_pending_replies',
     description: 'Recover original references for admitted tasks without a report (30 days). Previews are untrusted. Verify the sender and task before replying.',
@@ -259,7 +359,6 @@ export function install(ctx, { manage, receipts = createReceipts() }) {
   })
 
   // ---- Session management: create, archive and restore, per session as switched by the user. ----
-  const canManage = agent => Boolean(isMain(agent)) && manage.has(agent.id)
   const registerManaged = definition => contribute(definition, canManage)
   // Creator relations are kept in memory and recovered from the created session's own inbox after restart.
   const spawnedBy = new Map()
@@ -283,7 +382,7 @@ export function install(ctx, { manage, receipts = createReceipts() }) {
   // Acting on a session this session did not create needs the user's explicit, one-time approval.
   async function askApproval(agent, exec, toolName, label, text) {
     const service = ctx.get?.('approval')
-    if (!service) throw new Error(`${toolName} on a session this session did not create needs user approval, which is unavailable here.`)
+    if (!service) throw new Error(`${toolName} needs user approval, which is unavailable here.`)
     const displayReason = text(label)
     // Only use the policy-driven prompt when the session explicitly asks.
     // An inherited default may also be 'never'. Never retry a real rejection.
@@ -317,7 +416,6 @@ export function install(ctx, { manage, receipts = createReceipts() }) {
     if (!canManage(agent)) throw new Error('Session management is switched off for this session. Only the user can switch it on, in the model menu of this session.')
     return agent
   }
-  const workspaceOf = id => ctx.workspaceRegistry.list?.().find(w => w.sessionIds?.includes(id))
   // Archived main sessions, most recently archived first (the registry appends on archive); titles come
   // from the live session or the persisted projection cache (no Agent is activated just to list).
   async function archivedRows(selfId) {
@@ -343,7 +441,7 @@ export function install(ctx, { manage, receipts = createReceipts() }) {
       idempotencyKey: retryKey,
       task: { ...str, description: 'Complete, self-contained opening task for the new session; it does not see this conversation. Up to 16,384 UTF-16 code units.' },
       title: { ...str, description: 'Short session title, at most 120 characters, in the user\'s language.' },
-      cwd: { ...str, description: 'Absolute project directory; omission uses this session\'s workspace.' },
+      cwd: { ...str, description: 'Absolute project directory; defaults to current workspace. Other workspaces require approval.' },
       provider: { ...str, description: 'Optional provider ID; defaults to the current session provider.' },
       model: { ...str, description: 'Optional model ID; defaults to the current session model.' },
       reasoning_effort: { type: ['string', 'null'], description: 'Inherits the current effort even when changing models. Use null for the target model default.' },
@@ -375,6 +473,14 @@ export function install(ctx, { manage, receipts = createReceipts() }) {
       let location
       if (cwd !== undefined) {
         const ws = await ctx.workspaceRegistry.resolveByPath?.(cwd)
+        if (!ws || ws.id !== workspaceOf(creator.id)?.id) {
+          await askApproval(creator, exec, 'create_session', cwd, path => ({
+            en: `Start an independent task outside the current workspace in ${path}?`,
+            zh: `在当前工作区以外的 ${path} 新建会话并启动任务？`,
+          }))
+          managed(exec)
+          if (ws?.id !== (await ctx.workspaceRegistry.resolveByPath?.(cwd))?.id) throw new Error('Workspace changed before creation.')
+        }
         location = ws ? { workspaceId: ws.id } : { cwd }
       } else {
         const ws = workspaceOf(creator.id)
@@ -525,8 +631,8 @@ export default class SessionLink extends TypertRemoteService {
   constructor(ctx) {
     super(ctx, 'sessionLink')
     this.manage = createManageStore(join(ctx.profileContext.dir, 'session-link'))
-    this.refreshTools = install(ctx, { manage: this.manage, receipts: createReceipts(join(ctx.profileContext.dir, 'session-link')) })
     this.archivePolicy = autoArchive(ctx, join(ctx.profileContext.dir, 'session-link'), mainSession)
+    this.refreshTools = install(ctx, { manage: this.manage, receipts: createReceipts(join(ctx.profileContext.dir, 'session-link')), archivePolicy: this.archivePolicy })
     for (const name of ['manageState', 'setManage', 'archiveState', 'setArchiveDelay']) {
       Remote(SessionLink.prototype[name], { kind: 'method', name, static: false, private: false, addInitializer: init => init.call(this) })
     }

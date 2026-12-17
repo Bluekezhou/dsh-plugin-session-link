@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
@@ -8,22 +8,32 @@ import SessionLink from '../index.js'
 import { autoArchive } from '../auto-archive.mjs'
 
 function setup(t) {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_800_000_000_000 })
   const dir = mkdtempSync(join(tmpdir(), 'link-archive-'))
   t.after(() => rmSync(dir, { recursive: true }))
-  const session = { id: 's', header: {} }
+  const events = []
+  const session = { id: 's', header: { id: 's' }, get seq() { return events.length }, readEvents: async () => events.slice() }
   const agent = { session, status: 'idle', inbox: { nextStep: [], nextTurn: [] } }
   const task = { id: 'job', target: { kind: 'new' }, involvedSessionIds: [], lastDelivery: { messageId: 'm', targetSessionId: 's' } }
   const tasks = [task], archived = [], hooks = {}
   const schedule = { catalog: async () => tasks }
+  const sessionData = { open: async (id, options) => {
+    assert.equal(id, 's'); assert.deepEqual(options, { mode: 'read' })
+    return { ...session, inheritedEventCount: 0, persistedEventCount: events.length }
+  } }
   const ctx = {
+    inject: (_, fn) => fn(),
     effect: fn => { hooks.dispose = fn() }, on: (name, fn) => { hooks[name] = fn },
-    agents: { get: () => agent }, get: key => key === 'schedule' && schedule,
+    agents: { get: () => agent }, get: key => ({ schedule, sessionData })[key],
     workspaceRegistry: { archivedSessionIds: [], archiveSession: (...args) => archived.push(args) },
   }
   const mount = () => autoArchive(ctx, dir, s => !s.header.origin)
   const policy = mount()
-  const emit = (type, data) => hooks['session/event'](session, { type, data })
+  const emit = (type, data) => {
+    const event = { type, data, time: Date.now(), seq: events.length }
+    events.push(event)
+    hooks['session/event'](session, event)
+  }
   function start(kind = 'schedule') {
     emit('turn/start', { turn: 1 })
     emit('user/message', { source: { kind: 'auto-memory' } })
@@ -32,7 +42,7 @@ function setup(t) {
   }
   const end = (kind = 'completed') => emit('turn/end', { turn: 1, reason: { kind } })
   const tick = async ms => { t.mock.timers.tick(ms); await setImmediate() }
-  return { session, agent, task, tasks, archived, hooks, ctx, mount, policy, emit, start, end, tick, schedule }
+  return { dir, events, sessionData, session, agent, task, tasks, archived, hooks, ctx, mount, policy, emit, start, end, tick, schedule }
 }
 
 test('owner grant is off by default, persists and archives only after the selected delay', async t => {
@@ -47,10 +57,154 @@ test('owner grant is off by default, persists and archives only after the select
   await assert.rejects(owner.setArchiveDelay('0'), /Invalid/)
   await owner.setArchiveDelay(5)
   assert.equal(h.mount().state().minutes, 5)
+  h.events.length = 0 // start a fresh session, not a replay of the disabled turn
   h.start(); h.end(); await h.tick(299999)
   assert.deepEqual(h.archived, [])
   await h.tick(1)
   assert.deepEqual(h.archived, [['s', {}]])
+})
+
+async function waiting(t) {
+  const h = setup(t)
+  h.policy.set(5)
+  const msg = { id: 'm', source: { kind: 'schedule' } }
+  h.emit('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [msg] })
+  h.emit('turn/start', { turn: 1 })
+  h.emit('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] })
+  h.emit('user/message', msg)
+  assert.equal(h.policy.describe('s').state, 'running')
+  h.end()
+  await h.tick(60_000)
+  h.hooks.dispose()
+  return h
+}
+
+test('restore a known plan only, at its original deadline, and never repeat after restoration', async t => {
+  const h = await waiting(t)
+  const policy = h.mount()
+  const endedAt = new Date(Date.now() - 60_000).toISOString()
+  assert.deepEqual(policy.describe('s'), { enabled: true, delayMinutes: 5, state: 'scheduled', scheduleId: 'job',
+    endedAt, dueAt: new Date(Date.now() + 240_000).toISOString(), updatedAt: endedAt })
+  assert.equal(policy.describe('unknown').state, 'untracked')
+  await h.tick(239_999)
+  assert.deepEqual(h.archived, [])
+  await h.tick(1)
+  assert.deepEqual(h.archived, [['s', {}]])
+  h.hooks.dispose()
+  assert.equal(h.mount().describe('s').state, 'archived')
+  await h.tick(300_000)
+  assert.equal(h.archived.length, 1)
+})
+
+test('overdue cold plan waits for service activation, rechecks delivery history and never wakes an agent', async t => {
+  const h = await waiting(t)
+  await h.tick(300_000)
+  let ready
+  h.ctx.inject = (deps, fn) => { assert.deepEqual(deps, ['schedule', 'sessionData']); ready = fn }
+  h.ctx.agents.get = () => undefined
+  const previous = h.task.lastDelivery
+  h.task.lastDelivery = { messageId: 'later', targetSessionId: 'other' }
+  h.schedule.history = async args => {
+    assert.deepEqual(args, { id: 'job', limit: 100 })
+    return { records: [previous] }
+  }
+  const policy = h.mount()
+  await h.tick(1000)
+  assert.equal(policy.describe('s').state, 'scheduled')
+  ready(); await h.tick(0)
+  assert.deepEqual(h.archived, [['s', {}]])
+  assert.equal(policy.describe('s').state, 'archived')
+})
+
+for (const [reason, change] of Object.entries({
+  new_turn: h => h.events.push({ type: 'turn/start', data: { turn: 2 } }),
+  user_followup: h => h.events.push({ type: 'user/message', data: { source: { kind: 'session-link' } } }),
+  message_queued: h => h.events.push({ type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [{}] } }),
+  pending_inbox: h => h.events.push({ type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, inserted: [{ source: { kind: 'user-approval' } }] } }),
+  missing_turn_end: h => h.events.pop(),
+  turn_mismatch: h => { h.events.at(-1).time++ },
+  tool_error: h => h.events.push({ type: 'tool/result', data: { message: { isError: true } } }),
+  invalid_session: h => { h.session.header.isSeeded = true },
+  already_archived: h => h.ctx.workspaceRegistry.archivedSessionIds.push('s'),
+  pinned: h => { h.ctx.workspaceRegistry.pinnedSessionIds = ['s'] },
+  target_changed: h => { h.task.target = { kind: 'session', sessionId: 'other' } },
+  receipt_missing: h => { h.task.lastDelivery = undefined; h.schedule.history = async () => ({ records: [] }) },
+  agent_changed: h => { h.schedule.catalog = async () => { h.ctx.agents.get = () => h.agent; return h.tasks } },
+})) test(`cold recovery skips: ${reason}`, async t => {
+  const h = await waiting(t)
+  h.ctx.agents.get = () => undefined
+  change(h)
+  const policy = h.mount()
+  await h.tick(240_000)
+  assert.deepEqual(h.archived, [])
+  assert.equal(policy.describe('s').state, 'skipped')
+  assert.equal(policy.describe('s').reason, reason)
+})
+
+test('disabling then restoring the same delay does not revive old plans', async t => {
+  const h = await waiting(t)
+  const policy = h.mount()
+  policy.set(-1)
+  assert.equal(policy.describe('s').enabled, false)
+  policy.set(5)
+  h.hooks.dispose()
+  assert.equal(h.mount().describe('s').reason, 'disabled')
+  await h.tick(300_000)
+  assert.deepEqual(h.archived, [])
+})
+
+test('manual archive and restore cancels the timer even if session is live again', async t => {
+  const h = await waiting(t)
+  const policy = h.mount()
+  h.hooks['workspace/session-archived']({ sessionId: 's' })
+  await h.tick(300_000)
+  assert.equal(policy.describe('s').reason, 'already_archived')
+  assert.deepEqual(h.archived, [])
+})
+
+test('a failed archive is diagnosable, but never silently retried', async t => {
+  const h = await waiting(t)
+  h.ctx.workspaceRegistry.archiveSession = async () => { throw new Error('private detail') }
+  h.mount(); await h.tick(240_000); h.hooks.dispose()
+  const row = h.mount().describe('s')
+  assert.equal(row.state, 'failed')
+  assert.equal(row.reason, 'archive_error')
+  assert.doesNotMatch(JSON.stringify(row), /private detail/)
+})
+
+test('reload during a pending check leaves the old instance unable to archive', async t => {
+  const h = await waiting(t)
+  let resume
+  h.schedule.catalog = () => new Promise(resolve => { resume = () => resolve(h.tasks) })
+  h.mount(); await h.tick(240_000)
+  h.hooks.dispose()
+  h.schedule.catalog = async () => h.tasks
+  const policy = h.mount()
+  resume(); await h.tick(0)
+  assert.deepEqual(h.archived, [['s', {}]])
+  assert.equal(policy.describe('s').state, 'archived')
+})
+
+test('a missing read snapshot fails closed without inspecting unrelated sessions', async t => {
+  const h = await waiting(t)
+  h.ctx.agents.get = () => undefined
+  h.sessionData.open = async () => { throw new Error('session unavailable') }
+  const policy = h.mount()
+  await h.tick(240_000)
+  assert.deepEqual(h.archived, [])
+  assert.equal(policy.describe('s').reason, 'verification_error')
+})
+
+test('old grant without plans does not scan or backfill completed sessions', async t => {
+  const h = await waiting(t)
+  writeFileSync(join(h.dir, 'scheduled-archive.json'), JSON.stringify({ version: 1, minutes: 5 }))
+  let scanned = false
+  h.session.readEvents = () => { scanned = true; return h.events }
+  const policy = h.mount()
+  await h.tick(300_000)
+  assert.equal(policy.describe('s').state, 'untracked')
+  assert.equal(scanned, false)
+  assert.deepEqual(h.archived, [])
 })
 
 test('immediate mode rechecks a receipt committed after admission', async t => {
@@ -60,12 +214,43 @@ test('immediate mode rechecks a receipt committed after admission', async t => {
   assert.deepEqual(h.archived, [['s', {}]])
 })
 
+// Message order of a real first turn in which the Host injects the skill catalog and time.
+for (const kind of ['skill-catalog', 'time-context', 'agent-instructions', 'runtime-context', 'auto-memory'])
+  test(`archives despite the injected ${kind} message`, async t => {
+    const h = setup(t)
+    h.policy.set(0)
+    h.start()
+    h.emit('user/message', { id: kind, source: { kind, form: 'snapshot' } })
+    h.emit('tool/result', { message: { isError: false } })
+    h.end()
+    await h.tick(0)
+    assert.deepEqual(h.archived, [['s', {}]])
+  })
+
+test('approval-policy notice queued and consumed during cleanup preserves the 30-minute delay', async t => {
+  const h = setup(t)
+  h.policy.set(30)
+  h.start()
+  const notice = { id: 'notice', source: { kind: 'user-approval' } }
+  h.emit('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [notice] })
+  h.emit('agent/inbox/spliced', { target: 'next-step', start: 0, removedCount: 1, inserted: [] })
+  h.emit('user/message', notice)
+  h.end()
+  await h.tick(1_799_999)
+  assert.deepEqual(h.archived, [])
+  await h.tick(1)
+  assert.deepEqual(h.archived, [['s', {}]])
+})
+
 for (const [name, change] of Object.entries({
+  'mixed inbox': h => h.emit('agent/inbox/spliced', { inserted: [{ source: { kind: 'user-approval' } }, { source: { kind: 'user' } }] }),
+  'unknown inbox source': h => h.emit('agent/inbox/spliced', { inserted: [{}] }),
   reused: h => { h.task.target = { kind: 'session', sessionId: 's' } },
   once: h => { h.task.target = { kind: 'new_once', sessionId: 's' } },
   retargeted: h => h.task.involvedSessionIds.push('s'),
   mismatch: h => { h.task.lastDelivery.messageId = 'other' },
   manual: h => h.emit('user/message', { source: { kind: 'user' } }),
+  'other message source': h => h.emit('user/message', { id: 'x', source: { kind: 'session-link' } }),
   failure: h => h.emit('tool/result', { message: { isError: true } }),
   error: h => h.end('error'), blocked: h => h.end('blocked'), aborted: h => h.end('aborted'),
   busy: h => { h.agent.status = 'running' }, queued: h => h.agent.inbox.nextTurn.push({}),
