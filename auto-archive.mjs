@@ -11,6 +11,14 @@ const iso = time => new Date(time).toISOString()
 const terminal = ['cancelled', 'failed', 'archived', 'skipped']
 const matches = (delivery, plan) => delivery?.targetSessionId === plan.sessionId && delivery.messageId === plan.messageId
 
+// Dream rejects the pre-step before the host admits the schedule message.
+// Its no-change marker is the sole exception to normal turn completion.
+function dreamDelivery(source) {
+  if (source?.kind === 'auto-memory' && source.form === 'dream-skip' && source.gate === 'no-change' &&
+      typeof source.scheduleMessageId === 'string') return source.scheduleMessageId
+}
+const expectedEnd = plan => plan.dreamSkip ? 'blocked' : 'completed'
+
 function cancellation({ type, data }) {
   if (type === 'turn/start') return 'new_turn'
   if (type === 'user/message' && isNonInjected(data)) return 'user_followup'
@@ -23,6 +31,7 @@ function cancellation({ type, data }) {
 // count both durable queues, including injected messages that have not drained.
 function verify(events, plan) {
   let started = false, admitted = false, ended = false
+  let queued = false
   const pending = { 'next-step': 0, 'next-turn': 0 }
   for (const event of events) {
     const { type, data } = event
@@ -31,15 +40,24 @@ function verify(events, plan) {
       if (!Object.hasOwn(pending, target) || !Number.isSafeInteger(start) || start < 0 ||
           !Number.isSafeInteger(removedCount) || removedCount < 0 || start + removedCount > pending[target]) return 'invalid_inbox'
       pending[target] += inserted.length - removedCount
-      if (!started && inserted.every(m => !isNonInjected(m) || (m.source?.kind === 'schedule' && m.id === plan.messageId))) continue
+      if (!started && inserted.every(m => !isNonInjected(m) || (m.source?.kind === 'schedule' && m.id === plan.messageId))) {
+        if (inserted.some(m => m.source?.kind === 'schedule' && m.id === plan.messageId)) queued = true
+        continue
+      }
     }
     if (type === 'turn/start' && !started && data.turn === 1) { started = true; continue }
-    if (type === 'user/message' && started && !admitted && data.source?.kind === 'schedule' && data.id === plan.messageId) {
+    if (plan.dreamSkip && type === 'step/start') return 'unexpected_step'
+    if (plan.dreamSkip && type === 'user/message' && data.source?.form === 'dream-skip') {
+      if (!started || admitted || !queued || dreamDelivery(data.source) !== plan.messageId) return 'skip_mismatch'
+      admitted = true
+      continue
+    }
+    if (!plan.dreamSkip && type === 'user/message' && started && !admitted && data.source?.kind === 'schedule' && data.id === plan.messageId) {
       admitted = true
       continue
     }
     if (type === 'turn/end') {
-      if (!admitted || ended || data.turn !== 1 || data.reason.kind !== 'completed' ||
+      if (!admitted || ended || data.turn !== 1 || data.reason.kind !== expectedEnd(plan) ||
           event.seq !== plan.endSeq || event.time !== plan.endedAt) return 'turn_mismatch'
       ended = true
     }
@@ -225,9 +243,11 @@ export function autoArchive(ctx, dir, mainSession) {
     }
     const run = runs.get(session)
     if (!run) return
-    if (type === 'user/message' && isNonInjected(data)) {
-      if (data.source?.kind !== 'schedule' || !data.id) return runs.delete(session)
-      const plan = { sessionId: id, messageId: data.id, state: 'running', updatedAt: Date.now() }
+    const skipId = !row && type === 'user/message' && dreamDelivery(data.source)
+    if (type === 'user/message' && (skipId || isNonInjected(data))) {
+      if (!skipId && (data.source?.kind !== 'schedule' || !data.id)) return runs.delete(session)
+      const plan = { sessionId: id, messageId: skipId || data.id, state: 'running', updatedAt: Date.now() }
+      if (skipId) plan.dreamSkip = true
       records.set(id, plan)
       // Admission can precede the scheduler's durable commit. Retry at expiry.
       run.binding = (async () => receipt(await ctx.get('schedule').catalog(), plan))().catch(() => undefined)
@@ -239,7 +259,7 @@ export function autoArchive(ctx, dir, mainSession) {
     } else if (type === 'turn/end') {
       runs.delete(session)
       if (!run.binding || row?.state !== 'running') return
-      if (data.reason.kind !== 'completed' || data.turn !== 1) return finish(row, 'cancelled', 'turn_not_completed')
+      if (data.reason.kind !== expectedEnd(row) || data.turn !== 1) return finish(row, 'cancelled', 'turn_not_completed')
       if (!Number.isSafeInteger(event.time) || !Number.isSafeInteger(event.seq)) return finish(row, 'skipped', 'invalid_turn_end')
       Object.assign(row, { state: 'scheduled', endedAt: event.time, endSeq: event.seq, dueAt: event.time + minutes * 60_000, updatedAt: Date.now() })
       if (store(row)) arm(row, run.binding)

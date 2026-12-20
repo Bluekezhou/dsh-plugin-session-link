@@ -64,6 +64,44 @@ test('owner grant is off by default, persists and archives only after the select
   assert.deepEqual(h.archived, [['s', {}]])
 })
 
+function skippedDream(h, { gate = 'no-change', queued = true, step = false, end = 'blocked', messageId = 'm' } = {}) {
+  const msg = { id: 'm', source: { kind: 'schedule' } }
+  if (queued) h.emit('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [msg] })
+  h.emit('turn/start', { turn: 1 })
+  if (queued) h.emit('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] })
+  if (step) h.emit('step/start', { turn: 1, step: 1 })
+  h.emit('user/message', { id: 'notice', source: { kind: 'auto-memory', form: 'dream-skip', gate, scheduleMessageId: messageId } })
+  h.end(end)
+}
+
+test('no-change Dream binds the original schedule receipt and survives reload', async t => {
+  const h = setup(t)
+  h.policy.set(30)
+  skippedDream(h)
+  await h.tick(1)
+  h.hooks.dispose()
+  const policy = h.mount()
+  await h.tick(1_799_998)
+  assert.equal(policy.describe('s').state, 'scheduled')
+  await h.tick(1)
+  assert.deepEqual(h.archived, [['s', {}]])
+  assert.equal(policy.describe('s').state, 'archived')
+})
+
+for (const options of [{ gate: 'budget' }, { gate: 'retry-later' }, { queued: false }, { messageId: 'other' },
+  { step: true }, { end: 'interrupted' }, { end: 'completed' }, { followup: true }, { missingReceipt: true }, { pinned: true }]) {
+  test(`do not archive unsafe Dream skip ${JSON.stringify(options)}`, async t => {
+    const h = setup(t)
+    h.policy.set(0)
+    if (options.missingReceipt) h.task.lastDelivery = undefined
+    if (options.pinned) h.ctx.workspaceRegistry.pinnedSessionIds = ['s']
+    skippedDream(h, options)
+    if (options.followup) h.emit('user/message', { source: { kind: 'user' } })
+    await h.tick(0)
+    assert.deepEqual(h.archived, [])
+  })
+}
+
 async function waiting(t) {
   const h = setup(t)
   h.policy.set(5)
