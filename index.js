@@ -3,7 +3,7 @@ import { createReceipts } from './receipts.mjs'
 import { join } from 'node:path'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { createManageStore } from './manage-store.mjs'
-import { autoArchive, delays } from './auto-archive.mjs'
+import { autoArchive, delays, protections } from './auto-archive.mjs'
 import { sessionSummary, sessionDetails, matchesSession } from './query.mjs'
 import { listSessionTasks } from './tasks.mjs'
 
@@ -12,7 +12,7 @@ const str = { type: 'string' }
 const int = { type: 'integer' }
 const page = { offset: { ...int, minimum: 0 }, limit: { ...int, minimum: 1, maximum: 100, default: 25 } }
 const summaryFields = { id: str, title: str, status: str, origin: str, lastActivityAt: str, lastTurnResult: str }
-const archiveFields = object({ enabled: { type: 'boolean' }, delayMinutes: int, state: str, dueAt: str, endedAt: str, updatedAt: str, reason: str, scheduleId: str }, ['enabled', 'delayMinutes', 'state'])
+const archiveFields = object({ enabled: { type: 'boolean' }, delayMinutes: int, state: str, dueAt: str, endedAt: str, updatedAt: str, readAt: str, reason: str, scheduleId: str }, ['enabled', 'delayMinutes', 'state'])
 const deliveryOption = { ...str, enum: ['auto', 'wake', 'queue'], description: 'wake requests processing; queue never wakes; auto wakes idle previous senders. Do not combine with wake.' }
 const retryKey = { ...str, pattern: '^[A-Za-z0-9_.:-]{1,128}$', description: 'Use a unique key for each logical request. Repeat the same key and arguments on retry for up to 30 days.' }
 const receiptFields = { status: str, messageId: str, wakeRequested: { type: 'boolean' }, checkpoint: str, note: str }
@@ -633,7 +633,7 @@ export default class SessionLink extends TypertRemoteService {
     this.manage = createManageStore(join(ctx.profileContext.dir, 'session-link'))
     this.archivePolicy = autoArchive(ctx, join(ctx.profileContext.dir, 'session-link'), mainSession)
     this.refreshTools = install(ctx, { manage: this.manage, receipts: createReceipts(join(ctx.profileContext.dir, 'session-link')), archivePolicy: this.archivePolicy })
-    for (const name of ['manageState', 'setManage', 'archiveState', 'setArchiveDelay']) {
+    for (const name of ['manageState', 'setManage', 'archiveState', 'setArchiveDelay', 'archiveView']) {
       Remote(SessionLink.prototype[name], { kind: 'method', name, static: false, private: false, addInitializer: init => init.call(this) })
     }
   }
@@ -644,11 +644,19 @@ export default class SessionLink extends TypertRemoteService {
     this.owner('archiveState')
     return this.archivePolicy.state()
   }
-  async setArchiveDelay(minutes) {
+  async setArchiveDelay(minutes, protection) {
     this.owner('setArchiveDelay')
-    if (!delays.includes(minutes)) throw new RemoteError('gateway/bad-request', 'Invalid archive delay.', {})
-    try { return this.archivePolicy.set(minutes) }
+    if (!delays.includes(minutes) || (protection !== undefined && !protections.includes(protection))) throw new RemoteError('gateway/bad-request', 'Invalid archive delay.', {})
+    try { return this.archivePolicy.set(minutes, protection) }
     catch { throw new RemoteError('gateway/internal', 'Could not save automatic archiving.', {}) }
+  }
+  async archiveView(sessionId, seq, action) {
+    this.owner('archiveView')
+    if (typeof sessionId !== 'string' || !Number.isSafeInteger(seq) || !['read', 'view', 'leave'].includes(action)) {
+      throw new RemoteError('gateway/bad-request', 'Invalid archive view.', {})
+    }
+    try { return this.archivePolicy.view(sessionId, seq, action) }
+    catch { throw new RemoteError('gateway/internal', 'Could not save archive view.', {}) }
   }
   mainOnly(session) {
     const header = session?.header

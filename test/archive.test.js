@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import SessionLink from '../index.js'
-import { autoArchive } from '../auto-archive.mjs'
+import { adaptive, autoArchive, retention } from '../auto-archive.mjs'
 
 function setup(t) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_800_000_000_000 })
@@ -250,6 +250,105 @@ test('immediate mode rechecks a receipt committed after admission', async t => {
   h.policy.set(0); h.tasks.pop(); h.start(); await setImmediate()
   h.tasks.push(h.task); h.end(); await h.tick(0)
   assert.deepEqual(h.archived, [['s', {}]])
+})
+
+test('adaptive windows use actual occurrence gaps, bounded fallbacks and one-shot rules', () => {
+  assert.deepEqual(retention({ kind: 'every', everySeconds: 600 }), [10, 60])
+  assert.deepEqual(retention({ kind: 'every', everySeconds: 3600 }), [30, 360])
+  assert.deepEqual(retention({ kind: 'daily' }), [720, 1440])
+  assert.deepEqual(retention({ kind: 'weekly' }), [5040, 10080])
+  assert.deepEqual(retention({ kind: 'rrule', rrule: 'RRULE:FREQ=MONTHLY' }), [10080, 20160])
+  assert.deepEqual(retention({ kind: 'rrule', rrule: 'RRULE:FREQ=DAILY;COUNT=1' }), [1440, 10080])
+  assert.deepEqual(retention({ kind: 'cron', lastDelivery: { scheduledAt: '2026-12-21T10:00Z' }, scheduledAt: '2026-12-21T16:00Z' }), [180, 1440])
+})
+
+test('long fixed delays verify older pages of receipts', async t => {
+  const h = setup(t)
+  h.policy.set(10080); h.start(); h.end(); await h.tick(0)
+  const first = h.task.lastDelivery
+  h.task.lastDelivery = { messageId: 'later', targetSessionId: 'other' }
+  h.schedule.history = async ({ before }) => before === 'older' ? { records: [first] } : { records: [], nextBefore: 'older' }
+  await h.tick(10080 * min)
+  assert.equal(h.archived.length, 1)
+})
+
+const min = 60000
+async function daily(t, mode) {
+  const h = setup(t)
+  h.task.kind = 'daily'
+  h.policy.set(adaptive, mode)
+  h.start(); h.end(); await h.tick(0)
+  return h
+}
+
+test('unread daily result survives restart, expires at 24h, and rejects stale reads', async t => {
+  const h = await daily(t)
+  assert.equal(h.policy.view('s', -1, 'read').tracked, false)
+  assert.equal(h.policy.view('s', h.events.length, 'read').tracked, false)
+  await h.tick(720 * min)
+  h.hooks.dispose()
+  const p = h.mount()
+  assert.equal(p.state().protection, 'latest')
+  assert.equal(p.describe('s').delayMinutes, 720)
+  await h.tick(720 * min - 1)
+  assert.deepEqual(h.archived, [])
+  await h.tick(1)
+  assert.deepEqual(h.archived, [['s', {}]])
+})
+
+test('owner read persists; ongoing foreground holds and leaving grants five minutes', async t => {
+  const h = await daily(t)
+  const owner = Object.assign(Object.create(SessionLink.prototype), { archivePolicy: h.policy })
+  Object.defineProperty(owner, 'ctx', { value: { invocation: { peer: { principal: { kind: 'guest' } } } } })
+  await assert.rejects(owner.archiveView('s', 4, 'read'), /owner/)
+  owner.ctx.invocation.peer.principal.kind = 'owner'
+  await assert.rejects(owner.setArchiveDelay(adaptive, 'invalid'), /Invalid/)
+  await h.tick(800 * min)
+  assert.deepEqual(await owner.archiveView('s', -1, 'view'), { tracked: true, read: false })
+  assert.equal((await owner.archiveView('s', h.events.at(-1).seq, 'read')).read, true)
+  h.hooks.dispose()
+  const p = h.mount()
+  assert.equal(p.describe('s').readAt, new Date(Date.now()).toISOString())
+  await h.tick(4 * min)
+  assert.equal(p.view('s', -1, 'view').read, true)
+  await h.tick(2 * min)
+  p.view('s', -1, 'leave')
+  await h.tick(5 * min - 1)
+  assert.deepEqual(h.archived, [])
+  await h.tick(1)
+  assert.equal(h.archived.length, 1)
+})
+
+for (const mode of ['latest', 'all', 'off']) test(`new successful run, protection=${mode}`, async t => {
+  const h = await daily(t, mode)
+  const first = h.task.lastDelivery
+  h.schedule.history = async () => ({ records: [first] })
+  await h.tick(600 * min)
+  const other = { id: 'other', header: { id: 'other' } }
+  h.task.lastDelivery = { targetSessionId: 'other', messageId: 'second' }
+  for (const [seq, event] of h.events.entries()) {
+    const data = event.data.id === 'm' ? { ...event.data, id: 'second' } : event.data
+    h.hooks['session/event'](other, { ...event, seq, data, time: Date.now() })
+  }
+  await h.tick(0)
+  await h.tick(120 * min - 1)
+  assert.deepEqual(h.archived, [])
+  await h.tick(1)
+  assert.equal(h.archived.length, mode === 'all' ? 0 : 1)
+  assert.equal(h.policy.describe('other').state, 'scheduled')
+})
+
+test('foreground lease invalidates an archive already checking the receipt', async t => {
+  const h = await daily(t, 'off')
+  let resume
+  h.schedule.catalog = () => new Promise(resolve => { resume = () => resolve(h.tasks) })
+  await h.tick(720 * min)
+  h.policy.view('s', -1, 'view')
+  resume(); await h.tick(0)
+  assert.deepEqual(h.archived, [])
+  h.policy.set(-1)
+  await h.tick(5 * min)
+  assert.equal(h.policy.describe('s').reason, 'disabled')
 })
 
 // Message order of a real first turn in which the Host injects the skill catalog and time.

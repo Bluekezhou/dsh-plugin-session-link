@@ -14,6 +14,8 @@ test('only management stays in the model menu; archive settings are profile-wide
   runInNewContext(readFileSync(new URL('../client.js', import.meta.url), 'utf8'), { window })
   assert.deepEqual(entries.map(e => [e.name, e.id, e.label?.()]), [
     ['conversation.input.model.options', 'session-link.manage', undefined],
+    ['conversation.input.dock', 'session-link.view', undefined],
+    ['conversation.chat.turnTail', 'session-link.read', undefined],
     ['settings.section', 'session-link', '会话互联'],
   ])
 })
