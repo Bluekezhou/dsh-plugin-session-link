@@ -231,17 +231,17 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
         const { text, wake, idempotencyKey } = args
         return send({ to: original.sender, text, wake, idempotencyKey }, exec, original)
       }
-      return send({ ...args, to: original.sender, replyTo: original.id }, exec)
+      return send({ ...args, to: original.sender, replyTo: original.id }, exec, original)
     },
   })
 
-  async function send(args, exec, clarificationOf) {
+  async function send(args, exec, verifiedReply) {
     const sender = caller(ctx, exec)
     const { to, text, wake, replyTo, result, task } = args
     if (wake !== undefined && typeof wake !== 'boolean') throw new Error('wake must be a boolean.')
     if (task !== undefined && typeof task !== 'boolean') throw new Error('task must be a boolean.')
     if (Object.keys(args).some(k => !['to', 'text', 'wake', 'idempotencyKey', 'task', 'replyTo', 'result'].includes(k)) || typeof to !== 'string' || !to || typeof text !== 'string' || !text.trim() || text.length > 16384) throw new Error('Expected exact to id and nonblank text of at most 16,384 code units.')
-    if (clarificationOf) args = { ...args, clarificationOf: clarificationOf.id, rootId: clarificationOf.rootId, rootRef: clarificationOf.rootRef }
+    if (verifiedReply && replyTo === undefined) args = { ...args, clarificationOf: verifiedReply.id, rootId: verifiedReply.rootId, rootRef: verifiedReply.rootRef }
     // Retain direct UUID calls from older clients, never reinterpret a short ref as a destination.
     if (replyTo !== undefined || result !== undefined) {
       if (task) throw new Error('Cannot assign work and report a result together.')
@@ -252,7 +252,7 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
     const cached = receipts.prior(sender.id, 'relay', args)
     if (cached) return cached
     if (replyTo !== undefined) {
-      const original = receipts.incoming(sender.id, replyTo)
+      const original = verifiedReply ?? receipts.incoming(sender.id, replyTo)
       if (original.type === 'clarification') throw new Error('Cannot report on clarification. Use the original task ref from list_pending_replies.')
       if (original.sender !== to) throw new Error(`Target does not match original messageId. Use reply_session with the host replyRef and omit to.`)
     }
@@ -263,10 +263,11 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
     }
     if (ctx.workspaceRegistry.archivedSessionIds.includes(to)) throw new Error('Target session is archived; message not queued.')
     const wakeRequested = wake ?? (target.status === 'idle' && priorSenders(sender.session).has(to))
-    if (!sameWorkspace(sender, target)) {
+    // Only reply_session supplies a host-verified receipt, never caller-provided fields.
+    if (!verifiedReply && !sameWorkspace(sender, target)) {
       const fromWorkspace = workspaceOf(sender.id)?.id, toWorkspace = workspaceOf(to)?.id
       const label = `${titleOf(target) || ''} (${to})`
-      await askApproval(sender, exec, replyTo || clarificationOf ? 'reply_session' : 'message_session', label, name => ({
+      await askApproval(sender, exec, 'message_session', label, name => ({
         en: `Send across workspaces to ${name}${wakeRequested ? ' and request processing' : ' (queue only)'}?`,
         zh: `跨工作区发送给 ${name}${wakeRequested ? ' 并请求立即处理' : '（仅入队）'}？`,
       }))

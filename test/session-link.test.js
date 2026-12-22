@@ -228,6 +228,25 @@ test('cross-workspace approvals apply to silent sends, wake and creation; rechec
   assert.equal(m.b.inbox.length, 0)
 })
 
+test('cross-workspace replies need no approval, but new sends back still do', async () => {
+  for (const result of ['completed', 'blocked']) {
+    const { ctx, call, b, asks } = managed()
+    ctx.workspaceRegistry.list = () => [{ id: 'ws1', sessionIds: ['a'] }, { id: 'ws2', sessionIds: ['b'] }]
+    await call('message_session', { to: 'b', kind: 'task', text: 'review' })
+    assert.equal(asks.length, 1)
+    const replyRef = refOf(b.inbox[0])
+    for (const [type, delivery] of [['clarification', 'queue'], [result, 'wake']]) {
+      const reply = await call('reply_session', { replyRef, result: type, text: type, delivery }, b)
+      assert.equal(reply.status, 'queued')
+      assert.equal(reply.to, 'a')
+      assert.equal(reply.wakeRequested, delivery === 'wake')
+    }
+    assert.equal(asks.length, 1)
+    await call('message_session', { to: 'a', text: 'new message' }, b)
+    assert.equal(asks.length, 2)
+  }
+})
+
 test('only authorized callers can inspect cold and archived automatic decisions without waking peers', async () => {
   const decision = { state: 'scheduled', delayMinutes: 30, enabled: true, updatedAt: new Date().toISOString() }
   const m = managed({ archivePolicy: { describe: () => decision } })
