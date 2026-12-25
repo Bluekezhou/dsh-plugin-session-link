@@ -228,6 +228,80 @@ test('cross-workspace approvals apply to silent sends, wake and creation; rechec
   assert.equal(m.b.inbox.length, 0)
 })
 
+function timedSends() {
+  const m = managed()
+  const workspaces = [{ id: 'ws1', sessionIds: ['a'] }, { id: 'ws2', sessionIds: ['b', 'c'] }]
+  m.ctx.workspaceRegistry.list = () => workspaces
+  m.peers.push(m.agent('c'))
+  const prompts = []
+  const answer = (selected, extra = {}) => {
+    m.ctx.get('userQuestions').ask = async ({ questions: [q] }) => {
+      prompts.push(q)
+      return { answers: [{ id: q.id, selected, ...extra }] }
+    }
+  }
+  const send = (args = {}, who) => m.call('message_session', { to: 'b', text: 'hello', delivery: 'queue', ...args }, who)
+  return { ...m, workspaces, prompts, answer, send }
+}
+
+test('Chinese duration choices expire at the original deadline, including under never policy', async t => {
+  let now = 1000000
+  t.mock.method(Date, 'now', () => now)
+  for (const [label, minutes] of [['允许 5 分钟', 5], ['允许 30 分钟', 30], ['允许 1 小时', 60]]) {
+    const m = timedSends()
+    m.ctx.get('approval').overrideOf = () => 'never'
+    m.answer([label])
+    await m.send()
+    const q = m.prompts[0]
+    assert.match(q.question, /跨工作区.*b/)
+    assert.deepEqual(q.options.map(o => o.label), ['仅本次', '允许 5 分钟', '允许 30 分钟', '允许 1 小时', '拒绝'])
+    now += minutes * 60000 - 1
+    m.answer(['拒绝'])
+    await m.send({ kind: 'task' })
+    assert.equal(m.prompts.length, 1)
+    now++
+    await assert.rejects(m.send(), /Not approved/)
+    assert.equal(m.b.inbox.length, 2)
+  }
+})
+
+test('timed grants isolate direction, peers, workspaces, wake and management', async () => {
+  const m = timedSends()
+  m.answer(['允许 5 分钟'])
+  await m.send()
+  m.answer(['拒绝'])
+  await assert.rejects(m.send({ delivery: 'wake' }), /Not approved/)
+  await assert.rejects(m.send({ to: 'a' }, m.b), /Not approved/)
+  await assert.rejects(m.send({ to: 'c' }), /Not approved/)
+  await m.send()
+  await m.call('create_session', { cwd: '/outside', title: 'test', task: 'x' })
+  assert.equal(m.asks[0].toolName, 'create_session')
+  m.workspaces[1].id = 'ws3'
+  await assert.rejects(m.send(), /Not approved/)
+  assert.equal(m.prompts.length, 5)
+})
+
+test('only explicit offered durations grant reuse; stale approvals never stick', async () => {
+  const m = timedSends()
+  m.answer(['仅本次'])
+  await m.send()
+  for (const selected of [[], ['拒绝'], ['允许 2 小时'], ['仅本次', '允许 5 分钟']]) {
+    m.answer(selected)
+    await assert.rejects(m.send(), /Not approved/)
+  }
+  m.answer(['允许 5 分钟'], { custom: 'yes' })
+  await assert.rejects(m.send(), /Not approved/)
+  m.ctx.get('userQuestions').ask = async () => {
+    m.archived.push('b')
+    return { answers: [{ id: 'message_session', selected: ['允许 5 分钟'] }] }
+  }
+  await assert.rejects(m.send(), /changed/)
+  m.archived.pop()
+  m.answer(['拒绝'])
+  await assert.rejects(m.send(), /Not approved/)
+  assert.equal(m.b.inbox.length, 1)
+})
+
 test('cross-workspace replies need no approval, but new sends back still do', async () => {
   for (const result of ['completed', 'blocked']) {
     const { ctx, call, b, asks } = managed()

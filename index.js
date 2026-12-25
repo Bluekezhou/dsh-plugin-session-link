@@ -197,7 +197,7 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
   })
   register({
     name: 'message_session',
-    description: 'Send to a live main session. Cross-workspace sends require one-time approval. queued means insertion only. For replies use reply_session.',
+    description: 'Send to a live main session. Cross-workspace sends require one-time or time-limited user approval. queued means insertion only. For replies use reply_session.',
     parameters: object({
       to: { ...str, description: 'Exact live session id.' }, text: { ...str, description: 'Nonblank text, up to 16,384 UTF-16 code units.' },
       kind: { ...str, enum: ['message', 'task'], description: 'message (default) uses auto. task requests a result and defaults to wake.' },
@@ -235,6 +235,38 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
     },
   })
 
+  // Live instances, not ids: replacing either session drops its grants.
+  const sendGrants = new WeakMap()
+  const durations = new Map([['仅本次', 0], ['允许 5 分钟', 5], ['允许 30 分钟', 30], ['允许 1 小时', 60]])
+  async function confirmSend(sender, target, exec, wake, scope) {
+    const name = `${titleOf(target) || ''} (${target.id})`
+    const questions = ctx.get?.('userQuestions')
+    if (!scope || !questions?.ask) {
+      await askApproval(sender, exec, 'message_session', name, label => ({
+        en: `Send across workspaces to ${label}${wake ? ' and request processing' : ' (queue only)'}?`,
+        zh: `跨工作区发送给 ${label}${wake ? ' 并请求立即处理' : '（仅入队）'}？`,
+      }))
+      return 0
+    }
+    // Native approval cards only support a binary decision. Never infer a
+    // duration from free text, a skipped question or a normal approval.
+    const { answers } = await questions.ask({
+      agent: sender, signal: exec.signal,
+      questions: [{
+        id: 'message_session', header: '跨工作区发送',
+        question: `允许当前会话跨工作区发送给 ${name} ${wake ? '并请求立即处理' : '（仅入队，不唤醒对方）'}吗？`,
+        detail: `发起会话：${titleOf(sender) || sender.id}。限时授权仅限本会话以相同方式向该目标发送消息与任务，不自动续期。`,
+        options: [...durations.keys(), '拒绝'].map(label => ({ label })),
+      }],
+    })
+    const answer = answers?.[0]
+    if (exec.signal.aborted || !Array.isArray(answers) || answers.length !== 1 || answer?.id !== 'message_session' ||
+        answer.custom != null || !Array.isArray(answer.selected) || answer.selected.length !== 1 || !durations.has(answer.selected[0])) {
+      throw new Error('Not approved. 消息未发送。')
+    }
+    return durations.get(answer.selected[0])
+  }
+
   async function send(args, exec, verifiedReply) {
     const sender = caller(ctx, exec)
     const { to, text, wake, replyTo, result, task } = args
@@ -266,14 +298,21 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
     // Only reply_session supplies a host-verified receipt, never caller-provided fields.
     if (!verifiedReply && !sameWorkspace(sender, target)) {
       const fromWorkspace = workspaceOf(sender.id)?.id, toWorkspace = workspaceOf(to)?.id
-      const label = `${titleOf(target) || ''} (${to})`
-      await askApproval(sender, exec, 'message_session', label, name => ({
-        en: `Send across workspaces to ${name}${wakeRequested ? ' and request processing' : ' (queue only)'}?`,
-        zh: `跨工作区发送给 ${name}${wakeRequested ? ' 并请求立即处理' : '（仅入队）'}？`,
-      }))
-      caller(ctx, exec)
-      if (ctx.agents.get(to) !== target || !isMain(target) || ctx.workspaceRegistry.archivedSessionIds.includes(to) ||
-          fromWorkspace !== workspaceOf(sender.id)?.id || toWorkspace !== workspaceOf(to)?.id) throw new Error('Session or workspace changed; message not queued.')
+      if (!sendGrants.has(sender)) sendGrants.set(sender, new WeakMap())
+      const peers = sendGrants.get(sender)
+      let scope = peers.get(target)
+      if (!scope || scope.fromWorkspace !== fromWorkspace || scope.toWorkspace !== toWorkspace) {
+        scope = fromWorkspace && toWorkspace ? { fromWorkspace, toWorkspace, queue: 0, wake: 0 } : null
+        peers.set(target, scope)
+      }
+      const mode = wakeRequested ? 'wake' : 'queue'
+      if (!scope || scope[mode] <= Date.now()) {
+        const minutes = await confirmSend(sender, target, exec, wakeRequested, scope)
+        caller(ctx, exec)
+        if (ctx.agents.get(to) !== target || !isMain(target) || ctx.workspaceRegistry.archivedSessionIds.includes(to) ||
+            fromWorkspace !== workspaceOf(sender.id)?.id || toWorkspace !== workspaceOf(to)?.id) throw new Error('Session or workspace changed; message not queued.')
+        if (minutes) scope[mode] = Date.now() + minutes * 60_000
+      }
     }
     const reservation = receipts.reserve(sender.id, 'relay', args)
     if (reservation.replayed) return reservation
