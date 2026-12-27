@@ -481,7 +481,7 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
       idempotencyKey: retryKey,
       task: { ...str, description: 'Complete, self-contained opening task for the new session; it does not see this conversation. Up to 16,384 UTF-16 code units.' },
       title: { ...str, description: 'Short session title, at most 120 characters, in the user\'s language.' },
-      cwd: { ...str, description: 'Absolute project directory; defaults to current workspace. Other workspaces require approval.' },
+      cwd: { ...str, description: 'Absolute directory. A unique workspace main directory selects that workspace; other directories start an ungrouped session after approval. Omit to inherit the current workspace.' },
       provider: { ...str, description: 'Optional provider ID; defaults to the current session provider.' },
       model: { ...str, description: 'Optional model ID; defaults to the current session model.' },
       reasoning_effort: { type: ['string', 'null'], description: 'Inherits the current effort even when changing models. Use null for the target model default.' },
@@ -512,14 +512,24 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
 
       let location
       if (cwd !== undefined) {
-        const ws = await ctx.workspaceRegistry.resolveByPath?.(cwd)
+        // 0.4 allows several workspaces with the same main directory. Never
+        // pick one by registry order or silently grant its secondary roots.
+        const resolveTarget = async () => {
+          const matches = await ctx.workspaceRegistry.findByMainDirectory(cwd)
+          if (matches.length > 1) throw new Error('Ambiguous workspace directory. Omit cwd to inherit the current workspace.')
+          const ws = matches[0]
+          const roots = ws && ctx.workspaceRegistry.environments.require(ws.defaultEnvironmentId).resources
+          return { ws, label: ws ? JSON.stringify({ workspaceId: ws.id, roots }) : cwd }
+        }
+        const { ws, label } = await resolveTarget()
         if (!ws || ws.id !== workspaceOf(creator.id)?.id) {
-          await askApproval(creator, exec, 'create_session', cwd, path => ({
+          await askApproval(creator, exec, 'create_session', label, path => ({
             en: `Start an independent task outside the current workspace in ${path}?`,
             zh: `在当前工作区以外的 ${path} 新建会话并启动任务？`,
           }))
+          const after = await resolveTarget()
+          if (ws?.id !== after.ws?.id || label !== after.label) throw new Error('Workspace changed before creation.')
           managed(exec)
-          if (ws?.id !== (await ctx.workspaceRegistry.resolveByPath?.(cwd))?.id) throw new Error('Workspace changed before creation.')
         }
         location = ws ? { workspaceId: ws.id } : { cwd }
       } else {

@@ -175,7 +175,10 @@ function managed({ on = ['a'], approval = 'allowed-once', archivePolicy } = {}) 
     ...host,
     get: name => services[name],
     llm: { async resolveCallConfig(selection) { return selection } },
-    workspaceRegistry: { archivedSessionIds: archived, list: () => [{ id: 'ws1', path: '/w', sessionIds: ['a'] }], async resolveByPath(p) { return p === '/w' ? { id: 'ws1' } : undefined }, async archiveSession(id, opts) { archived.push(id); this.lastOpts = opts }, async unarchiveSession(id) { archived.splice(archived.indexOf(id), 1) } },
+    workspaceRegistry: { archivedSessionIds: archived, list: () => [{ id: 'ws1', defaultEnvironmentId: 'e1', sessionIds: ['a'] }],
+      async findByMainDirectory(p) { return p === '/w' ? this.list() : [] },
+      environments: { require: () => ({ resources: [{ kind: 'dir', path: '/w' }] }) },
+      async archiveSession(id, opts) { archived.push(id); this.lastOpts = opts }, async unarchiveSession(id) { archived.splice(archived.indexOf(id), 1) } },
     agents: { get: id => peers.find(p => p.id === id), list: () => peers },
     sessions: { async flush() { return true } },
     sessionTitle: { get: s => titles.get(s), rename: (s, t) => titles.set(s, { title: t }) },
@@ -376,6 +379,19 @@ test('create_session starts a titled session in the caller workspace and preset,
   assert.equal((await m.call('message_session', { to: 'a', text: 'done' }, s)).wakeRequested, true)
   await m.call('create_session', { task: 'x', title: 'y', cwd: '/elsewhere' })
   assert.deepEqual(m.created[1], { cwd: '/elsewhere', agentPreset: 'dispatcher' })
+})
+
+test('create_session refuses ambiguous workspace roots or changed secondary directories', async () => {
+  const m = managed(), registry = m.ctx.workspaceRegistry
+  const spawn = () => m.call('create_session', { task: 'x', title: 'test', cwd: '/w' })
+  registry.findByMainDirectory = async () => [{ id: 'ws1' }, { id: 'ws2' }]
+  await assert.rejects(spawn(), /Ambiguous/)
+  registry.findByMainDirectory = async () => [{ id: 'ws2', defaultEnvironmentId: 'e2' }]
+  let count = 0
+  registry.environments.require = () => ({ resources: [{kind:'dir', path:'/w'}, {kind:'dir', path:`/other${++count}`}] })
+  await assert.rejects(spawn(), /Workspace changed/)
+  assert.equal(m.asks.length, 1)
+  assert.equal(m.created.length, 0)
 })
 
 test('create_session snapshots the caller model before delivery and overrides fields independently', async () => {
