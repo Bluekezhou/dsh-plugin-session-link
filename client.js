@@ -2,12 +2,13 @@
   'use strict';
   const NS = 'session-link';
   const words = {
-    zh: { label: '会话管理', on: '已开启', help: '允许本会话的助手新建、归档和恢复会话（create_session / archive_session / unarchive_session）。只对本会话生效，新建出来的会话默认关闭；归档或恢复不是它自己建的会话时仍需你批准。', failed: '无法切换会话管理：{message}', unknown: '未知错误' },
-    en: { label: 'Session management', on: 'On', help: 'Let the assistant in this session create, archive and restore sessions (create_session / archive_session / unarchive_session). Applies to this session only; sessions it creates start switched off, and archiving or restoring a session it did not create still asks you.', failed: 'Could not switch session management: {message}', unknown: 'unknown error' },
+    zh: { label: '会话管理', on: '已开启', help: '允许本会话的助手新建、归档和恢复会话。新会话默认关闭此权限。如果会话不是该助手创建的，归档或恢复前需你批准。', failed: '无法切换会话管理：{message}', unknown: '未知错误' },
+    en: { label: 'Session management', on: 'On', help: 'Let this assistant create, archive and restore sessions. This permission is off by default in new sessions. Archiving or restoring sessions it didn’t create requires your approval.', failed: 'Could not switch session management: {message}', unknown: 'unknown error' },
   };
   Object.assign(words.zh, { archive: '定时任务自动归档', title: '会话互联', denied: '仅所有者可设置自动归档。', info: '对当前配置下所有工作区的「每次新建会话」定时任务生效。仅在首轮正常结束且没有工具报错时归档。复用会话和有追加消息的会话会保留。更改选项将取消等待中的归档。', off: '关闭', now: '完成后立即归档', later: '完成 {minutes} 分钟后归档', saving: '正在保存…', loading: '正在读取…', unavailable: '调度服务不可用', archiveError: '无法设置自动归档：{message}' });
   Object.assign(words.en, { archive: 'Scheduled session archiving', title: 'Session link', denied: 'Only the owner can configure automatic archiving.', info: 'Applies across this profile. Only first turns completed without tool errors qualify. Reused sessions and follow-ups are kept. Changing this option cancels pending archives.', off: 'Off', now: 'Archive on completion', later: 'Archive after {minutes} min', saving: 'Saving…', loading: 'Loading…', unavailable: 'Scheduler unavailable', archiveError: 'Cannot configure auto-archive: {message}' });
   Object.assign(words.zh, {
+    helpLabel: '会话管理说明',
     adaptive: '自适应', hours: '完成 {count} 小时后归档', day: '完成 1 天后归档', days: '完成 {count} 天后归档',
     protection: '未读保护', latest: '每个任务仅保护最新结果', all: '保护所有未读结果',
     adaptiveHelp: '按任务周期的一半保留（10 分钟至 7 天），一次性任务保留 24 小时。查看会话时暂停归档，离开后至少保留 5 分钟。',
@@ -15,6 +16,7 @@
     markRead: '标记已读', readDone: '已读', readError: '标记失败，请重试。',
   });
   Object.assign(words.en, {
+    helpLabel: 'About session management',
     adaptive: 'Adaptive', hours: 'Archive after {count} hours', day: 'Archive after 1 day', days: 'Archive after {count} days',
     protection: 'Unread protection', latest: 'Latest result per task only', all: 'All unread results',
     adaptiveHelp: 'Keep results for half the task interval (10 minutes to 7 days), or 24 hours for one-time tasks. Archiving pauses while viewing the session and for at least 5 minutes after leaving.',
@@ -131,10 +133,26 @@
   if (typeof module !== 'undefined' && module.exports && typeof window === 'undefined') { module.exports = { call, words, watchView, watchResult, archiveArgs, resultSeq }; return; }
   window.__ModuleLoader__.load({ id: '@local/dsh-plugin-session-link', factory(require) {
     const React = require('react'), h = React.createElement;
-    const css = '.slink-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 8px;font:var(--dsw-font-s-14);color:var(--dsw-alias-label-primary)}.slink-label{display:flex;flex-direction:column;min-width:0}.slink-help{font:var(--dsw-font-xs-12,12px/1.4 sans-serif);color:var(--dsw-alias-label-secondary);max-width:18rem;white-space:normal}.slink-switch{flex:none;position:relative;width:32px;height:18px;border-radius:9px;border:0;padding:0;cursor:pointer;background:var(--dsw-alias-border-l2);transition:background .15s}.slink-switch[aria-checked=true]{background:var(--dsw-alias-brand-primary,var(--dsw-alias-label-primary))}.slink-switch::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:var(--dsw-alias-bg-layer-1,#fff);transition:transform .15s}.slink-switch[aria-checked=true]::after{transform:translateX(14px)}.slink-switch:disabled{opacity:.5;cursor:default}.slink-switch:focus-visible{outline:2px solid currentColor;outline-offset:2px}';
+    const css = '.slink-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:5px 8px;border-radius:10px;font:var(--dsw-font-s-14);color:var(--dsw-alias-label-primary)}.slink-switch{flex:none;position:relative;width:32px;height:18px;border-radius:9px;border:0;padding:0;cursor:pointer;background:var(--dsw-alias-border-l2);transition:background .15s}.slink-switch[aria-checked=true]{background:var(--dsw-alias-brand-primary,var(--dsw-alias-label-primary))}.slink-switch::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:var(--dsw-alias-bg-layer-1,#fff);transition:transform .15s}.slink-switch[aria-checked=true]::after{transform:translateX(14px)}.slink-switch:disabled{opacity:.5;cursor:default}.slink-switch:focus-visible{outline:2px solid currentColor;outline-offset:2px}';
+    const helpCss = `
+      .slink-row:hover,.slink-row:has(:focus-visible){background-color:var(--dsw-alias-interactive-bg-hover,color-mix(in srgb,var(--dsw-alias-label-primary) 5%,transparent))}
+      .slink-label{display:inline-flex;align-items:center;gap:2px}
+      .slink-question{display:grid;place-items:center;flex:none;width:24px;height:24px;padding:0;border:0;background:transparent;color:var(--dsw-alias-label-secondary);cursor:help;border-radius:50%}
+      .slink-question span{box-sizing:border-box;width:14px;height:14px;border:1px solid currentColor;border-radius:50%;font:600 11px/12px sans-serif;text-align:center}
+      .slink-question:hover,.slink-question:focus-visible{color:var(--dsw-alias-label-primary)}
+      .slink-question:focus-visible{outline:2px solid currentColor}
+    `;
     return { inject: ['slots', 'locale', 'connection'], apply(ctx) {
       ctx.effect(() => ctx.locale.register(NS, words)); const t = ctx.locale.bind(NS);
+      const tipStyle = {
+        position: 'fixed', inset: 'auto', margin: 0, pointerEvents: 'none', boxSizing: 'border-box',
+        width: 'min(18rem, 100vw - 16px)', padding: '8px 10px', borderRadius: '8px',
+        background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)',
+        border: '1px solid var(--dsw-alias-border-l2)', font: 'var(--dsw-font-xs-12)',
+        lineHeight: 1.5, whiteSpace: 'normal', textAlign: 'start',
+      };
       function Toggle({ sessionId, locked, reportFailure }) {
+        const tip = React.useRef(null);
         const [state, setState] = React.useState(null), [pending, setPending] = React.useState(false);
         React.useEffect(() => {
           const abort = new AbortController();
@@ -148,9 +166,35 @@
             .then(v => setState(v), e => reportFailure?.(t('failed', { message: e?.message || t('unknown') })))
             .finally(() => setPending(false));
         };
-        return h('div', { className: 'slink-row' }, h('style', null, css),
-          h('span', { className: 'slink-label', id: 'slink-label-' + sessionId }, h('span', null, t('label')), h('span', { className: 'slink-help' }, t('help'))),
-          h('button', { type: 'button', role: 'switch', className: 'slink-switch', 'aria-checked': state.enabled, 'aria-labelledby': 'slink-label-' + sessionId, disabled: locked || pending, onClick: flip }));
+        const help = t('help');
+        const supportsTip = typeof HTMLElement !== 'undefined' && typeof HTMLElement.prototype.showPopover === 'function';
+        const showHelp = ({ currentTarget: trigger }) => {
+          const node = tip.current;
+          if (!node?.showPopover) return;
+          // Top layer keeps the hint outside the menu's scroll clipping.
+          node.showPopover();
+          const rect = trigger.getBoundingClientRect();
+          const view = trigger.ownerDocument.documentElement;
+          const above = rect.top - node.offsetHeight - 6;
+          node.style.left = Math.max(8, Math.min(rect.left, view.clientWidth - node.offsetWidth - 8)) + 'px';
+          node.style.top = Math.max(8, above >= 8 ? above : Math.min(rect.bottom + 6, view.clientHeight - node.offsetHeight - 8)) + 'px';
+        };
+        const hideHelp = () => tip.current?.hidePopover?.();
+        return h('div', { className: 'slink-row' }, h('style', null, css + helpCss),
+          supportsTip && h('span', { ref: tip, popover: 'manual', role: 'tooltip', style: tipStyle }, help),
+          h('span', { className: 'slink-label' },
+            h('span', { id: 'slink-label-' + sessionId }, t('label')),
+            h('button', {
+              type: 'button', role: 'menuitem', className: 'slink-question', title: supportsTip ? undefined : help,
+              'aria-label': t('helpLabel'), 'aria-description': help,
+              onPointerEnter: e => { if (e.pointerType !== 'touch') showHelp(e); },
+              onPointerLeave: hideHelp,
+              onFocus: e => { if (e.currentTarget.matches(':focus-visible')) showHelp(e); },
+              onClick: e => { if (tip.current?.matches(':popover-open')) hideHelp(); else showHelp(e); },
+              onBlur: hideHelp,
+              onKeyDown: e => { if (e.key === 'Escape') hideHelp(); },
+            }, h('span', { 'aria-hidden': true }, '?'))),
+          h('button', { type: 'button', role: 'switch', className: 'slink-switch', 'aria-checked': state.enabled, 'aria-labelledby': 'slink-label-' + sessionId, 'aria-description': help, disabled: locked || pending, onClick: flip }));
       }
       ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({ name: 'conversation.input.model.options', id: 'session-link.manage', order: 60 }, Toggle));
       const unread = new Set(), listeners = new Set();
