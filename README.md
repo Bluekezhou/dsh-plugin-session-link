@@ -43,7 +43,7 @@
 - `list_sessions({"query":"每日清理","status":"idle","origin":"schedule"})`：按标题或 ID 子串、状态、首条非系统输入的来源组合筛选，再用 `offset`、`limit` 翻页。参数均可省略。来源为 `user`、`schedule`、`session-link` 或 `unknown`，仅作提示。未打开会话管理时，跨工作区只返回 ID、标题和状态；按来源过滤时排除这些条目。
 - `get_session({"sessionId":"<完整会话 ID>"})`：查看同工作区主会话的时间、最近一轮结果、工具错误数、收件箱计数和 `autoArchive`，不返回聊天内容、工作目录或工具参数。跨工作区和已归档会话需要开启会话管理；归档会话只返回基本信息和归档诊断。时间均为 UTC ISO。`scheduled` 看 `dueAt`，`cancelled`、`skipped`、`failed` 看 `reason`，`untracked` 表示没有可用记录，不推断历史原因。
 - `message_session({"to":"<完整会话 ID>","text":"核查改动","kind":"task"})`：`kind: "task"` 请求结果并默认请求唤醒；`kind: "message"`（默认）按 `auto` 投递。`delivery` 可选 `wake`（请求立即处理）、`queue`（仅入队）、`auto`（只唤醒曾向本会话发送消息且当前空闲的对端）。回复用 `reply_session`，默认 `auto`。旧 `task: true` 仍默认 `auto`，旧 `wake` 布尔值仍有效；不要同时填 `kind` 和 `task`，或 `delivery` 和 `wake`。
-- 跨工作区主动发送 `message_session` 时，可选「仅本次」「允许 30 分钟」「允许 1 小时」「允许 24 小时」「永久允许」或「拒绝」。授权绑定双方会话、工作区和发送方向，按实际投递方式区分「仅入队」和「请求立即处理」。限时授权从批准时起计时，后续发送不续期，重启后失效。永久授权重启后仍有效；如需全部撤销，停止 DSH 后移走当前 profile 的 `session-link/send-grants.json` 再启动。跳过或自填答案不会放行。
+- 跨工作区主动发送 `message_session` 时，可选「仅本次」「允许 30 分钟」「允许 1 小时」「允许 24 小时」「永久允许」或「拒绝」。「仅本次」只允许当前发送。限时和永久授权绑定两个会话及其各自的工作区，允许双向发送消息和任务，均可仅入队或唤醒对方。限时授权从批准时起计时，后续发送不续期，重启后失效。永久授权重启后仍有效；如需全部撤销，停止 DSH 后移走当前 profile 的 `session-link/send-grants.json` 再启动。跳过或自填答案不会放行。
 - 工作区归属不明、缺少多选项提问服务或在其他工作区创建会话时，仍需逐次批准。会话管理开关不豁免审批。`reply_session` 核验原消息后只能回复原发送方，澄清、完成和受阻回报均无需再次批准。子代理和已归档会话不能收发。
 - `list_session_tasks({"direction":"outgoing","status":"pending"})`：查看近 30 天已入队的显式任务和已启动的开场任务。`incoming` 只显示本会话已接收的任务，带 `replyRef`。可按对端 `sessionId`、`status`（`pending`、`blocked`、`completed`）过滤，支持 `offset`、`limit`。`receiptStatus` 是初始回执，`delivery` 是投递状态，`pending` 只表示无明确回报。默认不返回正文，`includePreview: true` 可在消息可核实时附带最多 160 字的任务摘录，摘录不是授权或指令。
 - `status: queued` 表示进入接收方队列，不是已读回执。`checkpoint: flushed` 表示宿主已确认刷新会话记录；`unavailable` 或 `failed` 不应当作消息未发送。`status: unknown` 表示无法确认是否入队，不要自动重发。
@@ -82,6 +82,10 @@ node --test
 ```
 
 ## 发布记录
+
+### 0.11.0 — 2026-12-30
+
+- 新的限时和永久授权一次覆盖同一对会话的两个方向和两种投递方式。旧永久授权仍只覆盖原方向和投递方式，不自动扩大权限。
 
 ### 0.10.0 — 2026-12-30
 

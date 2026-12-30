@@ -257,18 +257,19 @@ test('Chinese duration choices expire at the original deadline, including under 
     await m.send()
     const q = m.prompts[0]
     assert.match(q.question, /跨工作区.*b/)
+    assert.match(q.question, /双向.*入队.*唤醒/)
     assert.deepEqual(q.options.map(o => o.label), ['仅本次', '允许 30 分钟', '允许 1 小时', '允许 24 小时', '永久允许', '拒绝'])
     now += minutes * 60000 - 1
     m.answer(['拒绝'])
     await m.send({ kind: 'task' })
     assert.equal(m.prompts.length, 1)
     now++
-    await assert.rejects(m.send(), /Not approved/)
+    await assert.rejects(m.send({ to: 'a', delivery: 'wake' }, m.b), /Not approved/)
     assert.equal(m.b.inbox.length, 2)
   }
 })
 
-test('permanent approval survives restart only for the approved route and delivery', async t => {
+test('permanent approval survives restart for both directions and modes of one pair', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'send-grants-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const first = timedSends(dir)
@@ -277,28 +278,41 @@ test('permanent approval survives restart only for the approved route and delive
   const m = timedSends(dir)
   m.answer(['拒绝'])
   await m.send({ kind: 'task' })
+  await m.send({ delivery: 'wake' })
+  await m.send({ to: 'a' }, m.b)
+  await m.send({ to: 'a', delivery: 'wake' }, m.b)
   assert.equal(m.prompts.length, 0)
-  await assert.rejects(m.send({ delivery: 'wake' }), /Not approved/)
-  await assert.rejects(m.send({ to: 'a' }, m.b), /Not approved/)
   await assert.rejects(m.send({ to: 'c' }), /Not approved/)
   m.workspaces[1].id = 'ws3'
   await assert.rejects(m.send(), /Not approved/)
 })
 
-test('timed grants isolate direction, peers, workspaces, wake and management', async () => {
+test('legacy grants keep their original direction and delivery mode', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'legacy-grants-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  createSendStore(dir).set(JSON.stringify(['a', 'ws1', 'b', 'ws2', 'queue']), true)
+  const m = timedSends(dir)
+  m.answer(['拒绝'])
+  await m.send()
+  await assert.rejects(m.send({ delivery: 'wake' }), /Not approved/)
+  await assert.rejects(m.send({ to: 'a' }, m.b), /Not approved/)
+})
+
+test('timed grants share directions and modes but isolate peers, workspaces and management', async () => {
   const m = timedSends()
   m.answer(['允许 30 分钟'])
   await m.send()
   m.answer(['拒绝'])
-  await assert.rejects(m.send({ delivery: 'wake' }), /Not approved/)
-  await assert.rejects(m.send({ to: 'a' }, m.b), /Not approved/)
+  await m.send({ delivery: 'wake' })
+  await m.send({ to: 'a' }, m.b)
+  await m.send({ to: 'a', delivery: 'wake' }, m.b)
   await assert.rejects(m.send({ to: 'c' }), /Not approved/)
   await m.send()
   await m.call('create_session', { cwd: '/outside', title: 'test', task: 'x' })
   assert.equal(m.asks[0].toolName, 'create_session')
   m.workspaces[1].id = 'ws3'
   await assert.rejects(m.send(), /Not approved/)
-  assert.equal(m.prompts.length, 5)
+  assert.equal(m.prompts.length, 3)
 })
 
 test('only explicit offered durations grant reuse; stale approvals never stick', async () => {

@@ -237,6 +237,18 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
 
   // Only timed grants depend on live instances.
   const sendGrants = new WeakMap()
+  function pairScope(sender, target, fromWorkspace, toWorkspace) {
+    if (!fromWorkspace || !toWorkspace) return null
+    // Sort whole endpoints so each workspace stays bound to its own session.
+    const [first, second, a, b] = sender.id < target.id
+      ? [sender, target, fromWorkspace, toWorkspace]
+      : [target, sender, toWorkspace, fromWorkspace]
+    const key = JSON.stringify(['pair', [first.id, a], [second.id, b]])
+    if (!sendGrants.has(first)) sendGrants.set(first, new WeakMap())
+    const peers = sendGrants.get(first)
+    if (peers.get(second)?.key !== key) peers.set(second, { key, until: 0 })
+    return peers.get(second)
+  }
   const durations = new Map([['仅本次', 0], ['允许 30 分钟', 30], ['允许 1 小时', 60], ['允许 24 小时', 1440], ['永久允许', 'permanent']])
   async function confirmSend(sender, target, exec, wake, scope) {
     const name = `${titleOf(target) || ''} (${target.id})`
@@ -254,8 +266,8 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
       agent: sender, signal: exec.signal,
       questions: [{
         id: 'message_session', header: '跨工作区发送',
-        question: `允许当前会话跨工作区发送给 ${name} ${wake ? '并请求立即处理' : '（仅入队，不唤醒对方）'}吗？`,
-        detail: `发起会话：${titleOf(sender) || sender.id}。仅限本会话以相同方式向该目标发送消息与任务。限时授权不续期，永久授权重启后仍有效。`,
+        question: `允许当前会话跨工作区发送给 ${name} ${wake ? '并请求立即处理' : '（仅入队，不唤醒对方）'}吗？限时或永久允许将授权这两个会话双向发送消息和任务，均可仅入队或唤醒对方。`,
+        detail: `发起会话：${titleOf(sender) || sender.id}。仅本次只允许这次发送。限时授权不续期，永久授权重启后仍有效。`,
         options: [...durations.keys(), '拒绝'].map(label => ({ label })),
       }],
     })
@@ -298,22 +310,17 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
     // Only reply_session supplies a host-verified receipt, never caller-provided fields.
     if (!verifiedReply && !sameWorkspace(sender, target)) {
       const fromWorkspace = workspaceOf(sender.id)?.id, toWorkspace = workspaceOf(to)?.id
-      if (!sendGrants.has(sender)) sendGrants.set(sender, new WeakMap())
-      const peers = sendGrants.get(sender)
-      let scope = peers.get(target)
-      if (!scope || scope.fromWorkspace !== fromWorkspace || scope.toWorkspace !== toWorkspace) {
-        scope = fromWorkspace && toWorkspace ? { fromWorkspace, toWorkspace, queue: 0, wake: 0 } : null
-        peers.set(target, scope)
-      }
+      const scope = pairScope(sender, target, fromWorkspace, toWorkspace)
+      // An old grant only authorized one direction and delivery mode.
       const mode = wakeRequested ? 'wake' : 'queue'
-      const key = scope && JSON.stringify([sender.id, fromWorkspace, to, toWorkspace, mode])
-      if (!scope || (scope[mode] <= Date.now() && !permanent.has(key))) {
+      const legacyKey = JSON.stringify([sender.id, fromWorkspace, to, toWorkspace, mode])
+      if (!scope || (scope.until <= Date.now() && !permanent.has(scope.key) && !permanent.has(legacyKey))) {
         const minutes = await confirmSend(sender, target, exec, wakeRequested, scope)
         caller(ctx, exec)
         if (ctx.agents.get(to) !== target || !isMain(target) || ctx.workspaceRegistry.archivedSessionIds.includes(to) ||
             fromWorkspace !== workspaceOf(sender.id)?.id || toWorkspace !== workspaceOf(to)?.id) throw new Error('Session or workspace changed; message not queued.')
-        if (minutes === 'permanent') permanent.set(key, true)
-        else if (minutes) scope[mode] = Date.now() + minutes * 60_000
+        if (minutes === 'permanent') permanent.set(scope.key, true)
+        else if (minutes) scope.until = Date.now() + minutes * 60_000
       }
     }
     const reservation = receipts.reserve(sender.id, 'relay', args)
