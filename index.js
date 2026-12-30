@@ -2,7 +2,7 @@ import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { createReceipts } from './receipts.mjs'
 import { join } from 'node:path'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import { createManageStore } from './manage-store.mjs'
+import { createManageStore, createSendStore } from './manage-store.mjs'
 import { autoArchive, delays, protections } from './auto-archive.mjs'
 import { sessionSummary, sessionDetails, matchesSession } from './query.mjs'
 import { listSessionTasks } from './tasks.mjs'
@@ -89,7 +89,7 @@ function caller(ctx, exec) {
  * Register the tools. Session management (create, archive, restore) is visible only to the main
  * sessions the user switched it on for in the Web UI; `manage.has(sessionId)` answers that.
  */
-export function install(ctx, { manage, receipts = createReceipts(), archivePolicy }) {
+export function install(ctx, { manage, receipts = createReceipts(), archivePolicy, permanent = createSendStore() }) {
   ctx.effect(() => () => receipts.close())
   // Direction matters: B may wake A by default only after A has sent to B.
   const contacts = new WeakMap()
@@ -197,7 +197,7 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
   })
   register({
     name: 'message_session',
-    description: 'Send to a live main session. Cross-workspace sends require one-time or time-limited user approval. queued means insertion only. For replies use reply_session.',
+    description: 'Send to a live main session. Cross-workspace sends require one-time, time-limited or permanent user approval. queued means insertion only. For replies use reply_session.',
     parameters: object({
       to: { ...str, description: 'Exact live session id.' }, text: { ...str, description: 'Nonblank text, up to 16,384 UTF-16 code units.' },
       kind: { ...str, enum: ['message', 'task'], description: 'message (default) uses auto. task requests a result and defaults to wake.' },
@@ -235,9 +235,9 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
     },
   })
 
-  // Live instances, not ids: replacing either session drops its grants.
+  // Only timed grants depend on live instances.
   const sendGrants = new WeakMap()
-  const durations = new Map([['仅本次', 0], ['允许 5 分钟', 5], ['允许 30 分钟', 30], ['允许 1 小时', 60]])
+  const durations = new Map([['仅本次', 0], ['允许 30 分钟', 30], ['允许 1 小时', 60], ['允许 24 小时', 1440], ['永久允许', 'permanent']])
   async function confirmSend(sender, target, exec, wake, scope) {
     const name = `${titleOf(target) || ''} (${target.id})`
     const questions = ctx.get?.('userQuestions')
@@ -255,7 +255,7 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
       questions: [{
         id: 'message_session', header: '跨工作区发送',
         question: `允许当前会话跨工作区发送给 ${name} ${wake ? '并请求立即处理' : '（仅入队，不唤醒对方）'}吗？`,
-        detail: `发起会话：${titleOf(sender) || sender.id}。限时授权仅限本会话以相同方式向该目标发送消息与任务，不自动续期。`,
+        detail: `发起会话：${titleOf(sender) || sender.id}。仅限本会话以相同方式向该目标发送消息与任务。限时授权不续期，永久授权重启后仍有效。`,
         options: [...durations.keys(), '拒绝'].map(label => ({ label })),
       }],
     })
@@ -306,12 +306,14 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
         peers.set(target, scope)
       }
       const mode = wakeRequested ? 'wake' : 'queue'
-      if (!scope || scope[mode] <= Date.now()) {
+      const key = scope && JSON.stringify([sender.id, fromWorkspace, to, toWorkspace, mode])
+      if (!scope || (scope[mode] <= Date.now() && !permanent.has(key))) {
         const minutes = await confirmSend(sender, target, exec, wakeRequested, scope)
         caller(ctx, exec)
         if (ctx.agents.get(to) !== target || !isMain(target) || ctx.workspaceRegistry.archivedSessionIds.includes(to) ||
             fromWorkspace !== workspaceOf(sender.id)?.id || toWorkspace !== workspaceOf(to)?.id) throw new Error('Session or workspace changed; message not queued.')
-        if (minutes) scope[mode] = Date.now() + minutes * 60_000
+        if (minutes === 'permanent') permanent.set(key, true)
+        else if (minutes) scope[mode] = Date.now() + minutes * 60_000
       }
     }
     const reservation = receipts.reserve(sender.id, 'relay', args)
@@ -682,7 +684,8 @@ export default class SessionLink extends TypertRemoteService {
     super(ctx, 'sessionLink')
     this.manage = createManageStore(join(ctx.profileContext.dir, 'session-link'))
     this.archivePolicy = autoArchive(ctx, join(ctx.profileContext.dir, 'session-link'), mainSession)
-    this.refreshTools = install(ctx, { manage: this.manage, receipts: createReceipts(join(ctx.profileContext.dir, 'session-link')), archivePolicy: this.archivePolicy })
+    const dir = join(ctx.profileContext.dir, 'session-link')
+    this.refreshTools = install(ctx, { manage: this.manage, receipts: createReceipts(dir), archivePolicy: this.archivePolicy, permanent: createSendStore(dir) })
     for (const name of ['manageState', 'setManage', 'archiveState', 'setArchiveDelay', 'archiveView']) {
       Remote(SessionLink.prototype[name], { kind: 'method', name, static: false, private: false, addInitializer: init => init.call(this) })
     }

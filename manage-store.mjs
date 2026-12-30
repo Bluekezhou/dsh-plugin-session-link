@@ -8,20 +8,29 @@ const MAX = 5000
 const validId = id => typeof id === 'string' && /^[\w.:-]{1,200}$/.test(id)
 
 export function createManageStore(dir, { logger = console } = {}) {
-  const file = join(dir, 'manage.json')
+  return createStore(dir, 'manage', 'sessions', validId, logger)
+}
+
+export function createSendStore(dir) {
+  return createStore(dir, 'send-grants', 'grants', key => typeof key === 'string' && key.length > 0, console)
+}
+
+function createStore(dir, name, field, valid, logger) {
+  const file = dir && join(dir, `${name}.json`)
   let ids = new Set()
-  try {
+  if (file) try {
     const st = lstatSync(file)
     if (st.isFile()) {
       const value = JSON.parse(readFileSync(file, 'utf8'))
-      if (value?.version === 1 && Array.isArray(value.sessions)) ids = new Set(value.sessions.filter(validId).slice(-MAX))
+      if (value?.version === 1 && Array.isArray(value[field])) ids = new Set(value[field].filter(valid).slice(-MAX))
     }
-  } catch (e) { if (e?.code !== 'ENOENT') logger.warn?.('[dsh-session-link] could not read session management state; starting with all sessions off', e?.message) }
+  } catch (e) { if (e?.code !== 'ENOENT') logger.warn?.(`[dsh-session-link] could not read ${name}; starting with no grants`, e?.message) }
   function save() {
+    if (!file) return
     mkdirSync(dir, { recursive: true, mode: 0o700 })
-    const temp = join(dir, `.manage-${randomUUID()}.tmp`)
+    const temp = join(dir, `.${name}-${randomUUID()}.tmp`)
     try {
-      writeFileSync(temp, JSON.stringify({ version: 1, sessions: [...ids] }), { mode: 0o600, flag: 'wx' })
+      writeFileSync(temp, JSON.stringify({ version: 1, [field]: [...ids] }), { mode: 0o600, flag: 'wx' })
       renameSync(temp, file)
     } catch (e) { try { unlinkSync(temp) } catch {} throw e }
   }
@@ -29,7 +38,7 @@ export function createManageStore(dir, { logger = console } = {}) {
     has: id => ids.has(id),
     /** Persist first, then expose: a failed write leaves the previous state in effect. */
     set(id, enabled) {
-      if (!validId(id) || typeof enabled !== 'boolean') throw new TypeError('invalid session management change')
+      if (!valid(id) || typeof enabled !== 'boolean') throw new TypeError(`invalid ${name} change`)
       if (ids.has(id) === enabled) return enabled
       const previous = ids
       ids = new Set(ids)

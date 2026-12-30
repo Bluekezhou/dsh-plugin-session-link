@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { install } from '../index.js'
 import SessionLink from '../index.js'
-import { createManageStore } from '../manage-store.mjs'
+import { createManageStore, createSendStore } from '../manage-store.mjs'
 import { mkdtempSync, rmSync, readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -136,7 +136,7 @@ test('restored own inbox history restores the direction without trusting body te
   assert.equal((await call('message_session',{to:a.id,text:'update'},b)).wakeRequested,true);
 });
 
-function managed({ on = ['a'], approval = 'allowed-once', archivePolicy } = {}) {
+function managed({ on = ['a'], approval = 'allowed-once', archivePolicy, permanent } = {}) {
   const agent = (id, header = {}) => ({
     id, status: 'idle', session: { id, header, events: [], ownEvents() { return this.events } }, inbox: [],
     model: {
@@ -185,7 +185,7 @@ function managed({ on = ['a'], approval = 'allowed-once', archivePolicy } = {}) 
   }
   const enabled = new Set(on)
   const manage = { has: id => enabled.has(id), set(id, value) { if (value) enabled.add(id); else enabled.delete(id) } }
-  const refreshTools = install(ctx, { manage, archivePolicy })
+  const refreshTools = install(ctx, { manage, archivePolicy, permanent })
   const call = (name, args, who = a) => tools.get(name).execute(args, { agent: who, signal: new AbortController().signal, callId: 'call-1' })
   return { a, b, child, ctx, tools, titles, archived, asks, created, call, peers, cold, agent, enabled, hooks, manage, refreshTools }
 }
@@ -231,8 +231,8 @@ test('cross-workspace approvals apply to silent sends, wake and creation; rechec
   assert.equal(m.b.inbox.length, 0)
 })
 
-function timedSends() {
-  const m = managed()
+function timedSends(dir) {
+  const m = managed({ permanent: createSendStore(dir) })
   const workspaces = [{ id: 'ws1', sessionIds: ['a'] }, { id: 'ws2', sessionIds: ['b', 'c'] }]
   m.ctx.workspaceRegistry.list = () => workspaces
   m.peers.push(m.agent('c'))
@@ -250,14 +250,14 @@ function timedSends() {
 test('Chinese duration choices expire at the original deadline, including under never policy', async t => {
   let now = 1000000
   t.mock.method(Date, 'now', () => now)
-  for (const [label, minutes] of [['允许 5 分钟', 5], ['允许 30 分钟', 30], ['允许 1 小时', 60]]) {
+  for (const [label, minutes] of [['允许 30 分钟', 30], ['允许 1 小时', 60], ['允许 24 小时', 1440]]) {
     const m = timedSends()
     m.ctx.get('approval').overrideOf = () => 'never'
     m.answer([label])
     await m.send()
     const q = m.prompts[0]
     assert.match(q.question, /跨工作区.*b/)
-    assert.deepEqual(q.options.map(o => o.label), ['仅本次', '允许 5 分钟', '允许 30 分钟', '允许 1 小时', '拒绝'])
+    assert.deepEqual(q.options.map(o => o.label), ['仅本次', '允许 30 分钟', '允许 1 小时', '允许 24 小时', '永久允许', '拒绝'])
     now += minutes * 60000 - 1
     m.answer(['拒绝'])
     await m.send({ kind: 'task' })
@@ -268,9 +268,26 @@ test('Chinese duration choices expire at the original deadline, including under 
   }
 })
 
+test('permanent approval survives restart only for the approved route and delivery', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'send-grants-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const first = timedSends(dir)
+  first.answer(['永久允许'])
+  await first.send()
+  const m = timedSends(dir)
+  m.answer(['拒绝'])
+  await m.send({ kind: 'task' })
+  assert.equal(m.prompts.length, 0)
+  await assert.rejects(m.send({ delivery: 'wake' }), /Not approved/)
+  await assert.rejects(m.send({ to: 'a' }, m.b), /Not approved/)
+  await assert.rejects(m.send({ to: 'c' }), /Not approved/)
+  m.workspaces[1].id = 'ws3'
+  await assert.rejects(m.send(), /Not approved/)
+})
+
 test('timed grants isolate direction, peers, workspaces, wake and management', async () => {
   const m = timedSends()
-  m.answer(['允许 5 分钟'])
+  m.answer(['允许 30 分钟'])
   await m.send()
   m.answer(['拒绝'])
   await assert.rejects(m.send({ delivery: 'wake' }), /Not approved/)
@@ -288,15 +305,15 @@ test('only explicit offered durations grant reuse; stale approvals never stick',
   const m = timedSends()
   m.answer(['仅本次'])
   await m.send()
-  for (const selected of [[], ['拒绝'], ['允许 2 小时'], ['仅本次', '允许 5 分钟']]) {
+  for (const selected of [[], ['拒绝'], ['允许 5 分钟'], ['仅本次', '永久允许']]) {
     m.answer(selected)
     await assert.rejects(m.send(), /Not approved/)
   }
-  m.answer(['允许 5 分钟'], { custom: 'yes' })
+  m.answer(['永久允许'], { custom: 'yes' })
   await assert.rejects(m.send(), /Not approved/)
   m.ctx.get('userQuestions').ask = async () => {
     m.archived.push('b')
-    return { answers: [{ id: 'message_session', selected: ['允许 5 分钟'] }] }
+    return { answers: [{ id: 'message_session', selected: ['永久允许'] }] }
   }
   await assert.rejects(m.send(), /changed/)
   m.archived.pop()
