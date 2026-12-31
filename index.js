@@ -123,9 +123,29 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
   const canInspect = (self, target) => self === target || canManage(self) || sameWorkspace(self, target)
   const titleOf = agent => ctx.sessionTitle.get(agent.session)?.title?.slice(0, 160)
   const brief = (agent, title) => ({ id: agent.id, status: agent.status, ...(title && { title }) })
+  // Session summaries are passive: listing peers must not resume their Agents.
+  async function storedMainSessions(exec) {
+    const controller = ctx.get?.('sessionController')
+    const rows = new Map()
+    if (!controller?.list) return rows
+    const signal = AbortSignal.any([exec.signal, AbortSignal.timeout(5000)])
+    let items
+    try { ({ items } = await controller.list({}, signal)) }
+    catch {
+      exec.signal.throwIfAborted()
+      throw new Error('Session index unavailable. Cannot verify unloaded sessions.')
+    }
+    caller(ctx, exec)
+    for (const item of items) {
+      if (!mainSession({ header: item })) continue
+      const title = item.projections?.values?.title
+      rows.set(item.sessionId, brief({ id: item.sessionId, status: 'unloaded' }, typeof title === 'string' && title.slice(0, 160)))
+    }
+    return rows
+  }
   register({
     name: 'list_sessions',
-    description: 'Find other live main sessions. Use exact ids. Outside your workspace only id, title and status are visible unless session management is on.',
+    description: 'Find other main sessions, including unloaded sessions (no origin filter). Use exact ids. Outside your workspace only id, title and status are visible unless session management is on.',
     parameters: object({ ...page, query: { ...str, maxLength: 160, description: 'Substring of title or id.' }, status: str, origin: { ...str, enum: ['schedule', 'session-link', 'user', 'unknown'] }, archived: { type: 'boolean', description: 'Archived instead of live; requires session management. No origin filter.' } }),
     output: output(object({ self: str, sessions: { type: 'array', items: object(summaryFields, ['id', 'status']) }, total: int, nextOffset: int }, ['self', 'sessions', 'total'])),
     async execute({ offset = 0, limit = 25, archived: wantArchived = false, query, status, origin }, exec) {
@@ -142,9 +162,11 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
         const sessions = rows.slice(offset, offset + limit)
         return { self: self.id, sessions, total: rows.length, ...(offset + limit < rows.length ? { nextOffset: offset + limit } : {}) }
       }
+      const stored = !origin && (!status || status === 'unloaded') ? await storedMainSessions(exec) : new Map()
       const sessions = []
       let total = 0
       for (const peer of ctx.agents.list()) {
+        stored.delete(peer.id)
         if (peer === self || !isMain(peer) || ctx.workspaceRegistry.archivedSessionIds.includes(peer.id)) continue
         const title = titleOf(peer)
         let row = brief(peer, title)
@@ -158,6 +180,12 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
         }
         if (origin && row.origin !== origin) continue
         if (onPage) sessions.push(row)
+        total++
+      }
+      const archived = new Set(ctx.workspaceRegistry.archivedSessionIds)
+      for (const row of stored.values()) {
+        if (row.id === self.id || archived.has(row.id) || !matchesSession(row, { query, status })) continue
+        if (total >= offset && sessions.length < limit) sessions.push(row)
         total++
       }
       if (!canManage(self) && sessions.some(row => row.origin && !workspaceOf(self.id)?.sessionIds.includes(row.id))) throw new Error('Session access changed. Retry the query.')
@@ -180,7 +208,14 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
         managed(exec)
         if (!row || !archived()) throw new Error('Archived main session unavailable.')
       } else {
-        const peer = ctx.agents.get(sessionId)
+        let peer = ctx.agents.get(sessionId)
+        if (!peer && (canManage(self) || sameWorkspace(self, { id: sessionId }))) {
+          const stored = (await storedMainSessions(exec)).get(sessionId)
+          peer = ctx.agents.get(sessionId)
+          if (!peer && stored && !archived() && canInspect(self, stored)) {
+            return { ...stored, ...(archivePolicy && { autoArchive: archivePolicy.describe(sessionId) }) }
+          }
+        }
         // After a restart, an outstanding plan can outlive the loaded Agent.
         // Expose only its recorded decision, not the cold transcript.
         if (!peer && canManage(self)) {
@@ -197,9 +232,9 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
   })
   register({
     name: 'message_session',
-    description: 'Send to a live main session. Cross-workspace sends require one-time, time-limited or permanent user approval. queued means insertion only. For replies use reply_session.',
+    description: 'Send to a non-archived main session, loading it if needed. Cross-workspace sends require one-time, time-limited or permanent user approval. queued means insertion only. For replies use reply_session.',
     parameters: object({
-      to: { ...str, description: 'Exact live session id.' }, text: { ...str, description: 'Nonblank text, up to 16,384 UTF-16 code units.' },
+      to: { ...str, description: 'Exact main session id.' }, text: { ...str, description: 'Nonblank text, up to 16,384 UTF-16 code units.' },
       kind: { ...str, enum: ['message', 'task'], description: 'message (default) uses auto. task requests a result and defaults to wake.' },
       delivery: deliveryOption, wake: { type: 'boolean', description: 'Legacy delivery flag.' },
       idempotencyKey: retryKey, task: { type: 'boolean', description: 'Legacy task flag; defaults to auto delivery. Do not combine with kind.' },
@@ -251,7 +286,7 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
   }
   const durations = new Map([['仅本次', 0], ['允许 30 分钟', 30], ['允许 1 小时', 60], ['允许 24 小时', 1440], ['永久允许', 'permanent']])
   async function confirmSend(sender, target, exec, wake, scope) {
-    const name = `${titleOf(target) || ''} (${target.id})`
+    const name = `${(target.session ? titleOf(target) : target.title) || ''} (${target.id})`
     const questions = ctx.get?.('userQuestions')
     if (!scope || !questions?.ask) {
       await askApproval(sender, exec, 'message_session', name, label => ({
@@ -300,28 +335,55 @@ export function install(ctx, { manage, receipts = createReceipts(), archivePolic
       if (original.type === 'clarification') throw new Error('Cannot report on clarification. Use the original task ref from list_pending_replies.')
       if (original.sender !== to) throw new Error(`Target does not match original messageId. Use reply_session with the host replyRef and omit to.`)
     }
-    const target = ctx.agents.get(to)
-    if (!isMain(target) || target === sender) {
-      const malformed = to.startsWith('session-') && !/^session-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(to)
-      throw new Error(`${malformed ? 'Malformed session UUID (expected 8-4-4-4-12 digits).' : 'Target must be a different live main session.'} Copy the exact id from list_sessions or use reply_session for reports.`)
-    }
     if (ctx.workspaceRegistry.archivedSessionIds.includes(to)) throw new Error('Target session is archived; message not queued.')
-    const wakeRequested = wake ?? (target.status === 'idle' && priorSenders(sender.session).has(to))
+    let target = ctx.agents.get(to), cold = false
+    if (!target) {
+      if (to.startsWith('session-') && !/^session-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(to)) {
+        throw new Error('Malformed session UUID (expected 8-4-4-4-12 digits). Copy the exact id from list_sessions.')
+      }
+      const stored = (await storedMainSessions(exec)).get(to)
+      caller(ctx, exec)
+      if (ctx.workspaceRegistry.archivedSessionIds.includes(to)) throw new Error('Target session is archived; message not queued.')
+      target = ctx.agents.get(to)
+      if (!target && stored) { target = stored; cold = true }
+      if (!target) throw new Error('Main session not found. Copy the exact id from list_sessions or use reply_session for reports.')
+    }
+    if ((!cold && !isMain(target)) || target === sender) throw new Error('Target must be a different main session.')
+    const fromWorkspace = workspaceOf(sender.id)?.id, toWorkspace = workspaceOf(to)?.id
+    const checkPair = () => {
+      caller(ctx, exec)
+      if (ctx.workspaceRegistry.archivedSessionIds.includes(to) || fromWorkspace !== workspaceOf(sender.id)?.id ||
+          toWorkspace !== workspaceOf(to)?.id || (!cold && (ctx.agents.get(to) !== target || !isMain(target) || target.id !== to))) {
+        throw new Error('Session or workspace changed; message not queued.')
+      }
+    }
+    const wakeRequested = wake ?? ((cold || target.status === 'idle') && priorSenders(sender.session).has(to))
+    let minutes = 0
     // Only reply_session supplies a host-verified receipt, never caller-provided fields.
     if (!verifiedReply && !sameWorkspace(sender, target)) {
-      const fromWorkspace = workspaceOf(sender.id)?.id, toWorkspace = workspaceOf(to)?.id
       const scope = pairScope(sender, target, fromWorkspace, toWorkspace)
       // An old grant only authorized one direction and delivery mode.
       const mode = wakeRequested ? 'wake' : 'queue'
       const legacyKey = JSON.stringify([sender.id, fromWorkspace, to, toWorkspace, mode])
       if (!scope || (scope.until <= Date.now() && !permanent.has(scope.key) && !permanent.has(legacyKey))) {
-        const minutes = await confirmSend(sender, target, exec, wakeRequested, scope)
-        caller(ctx, exec)
-        if (ctx.agents.get(to) !== target || !isMain(target) || ctx.workspaceRegistry.archivedSessionIds.includes(to) ||
-            fromWorkspace !== workspaceOf(sender.id)?.id || toWorkspace !== workspaceOf(to)?.id) throw new Error('Session or workspace changed; message not queued.')
-        if (minutes === 'permanent') permanent.set(scope.key, true)
-        else if (minutes) scope.until = Date.now() + minutes * 60_000
+        minutes = await confirmSend(sender, target, exec, wakeRequested, scope)
+        checkPair()
       }
+    }
+    if (cold) {
+      let resolved
+      try { resolved = await ctx.get('sessionController').resolveAgent(to) }
+      catch { exec.signal.throwIfAborted(); throw new Error('Failed to load target session; message not queued.') }
+      if (resolved?.error?.code === 'session/not-found') throw new Error('Target session no longer exists; message not queued.')
+      if (!isMain(resolved?.agent)) throw new Error('Failed to load target main session; message not queued.')
+      target = resolved.agent
+      cold = false
+      checkPair()
+    }
+    if (minutes) {
+      const scope = pairScope(sender, target, fromWorkspace, toWorkspace)
+      if (minutes === 'permanent') permanent.set(scope.key, true)
+      else scope.until = Date.now() + minutes * 60_000
     }
     const reservation = receipts.reserve(sender.id, 'relay', args)
     if (reservation.replayed) return reservation

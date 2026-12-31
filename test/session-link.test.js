@@ -190,6 +190,68 @@ function managed({ on = ['a'], approval = 'allowed-once', archivePolicy, permane
   return { a, b, child, ctx, tools, titles, archived, asks, created, call, peers, cold, agent, enabled, hooks, manage, refreshTools }
 }
 
+test('restart: passive discovery, pagination, exact delivery and replay for an unloaded peer', async () => {
+  const m = managed({ on: [] })
+  const to = `session-${randomUUID()}`, peer = m.agent(to)
+  m.ctx.workspaceRegistry.list = () => [{ id: 'ws', sessionIds: ['a', to] }]
+  m.cold.set(to, peer)
+  m.cold.set('b', m.b)
+  m.cold.set('side', m.agent('side', { origin: 'side' }))
+  m.cold.set('old', m.agent('old'))
+  m.archived.push('old')
+  const row = { id: to, status: 'unloaded', title: 'cold ' + to }
+  assert.deepEqual(await m.call('list_sessions', { offset: 1 }), { self: 'a', sessions: [row], total: 2 })
+  assert.deepEqual((await m.call('list_sessions', { query: 'cold', status: 'unloaded' })).sessions, [row])
+  assert.equal((await m.call('list_sessions', { query: to, origin: 'unknown' })).total, 0)
+  assert.deepEqual(await m.call('get_session', { sessionId: to }), row)
+  assert.equal(m.ctx.agents.get(to), undefined)
+  const args = { to, text: 'ping', delivery: 'queue', idempotencyKey: 'restart' }
+  const receipt = await m.call('message_session', args)
+  assert.equal(receipt.checkpoint, 'flushed')
+  assert.equal(receipt.wakeRequested, false)
+  assert.equal((await m.call('message_session', args)).messageId, receipt.messageId)
+  assert.equal(peer.inbox.length, 1)
+  assert.equal((await m.call('list_sessions', { query: to })).total, 1)
+})
+
+test('cold cross-workspace approval precedes loading; timed grant binds to the resumed agent', async () => {
+  const m = managed({ on: [] }), peer = m.agent('remote')
+  m.cold.set(peer.id, peer)
+  m.ctx.workspaceRegistry.list = () => [{ id: 'ws', sessionIds: ['a'] }, { id: 'other', sessionIds: [peer.id] }]
+  let answer = '拒绝', asked = 0
+  m.ctx.get('userQuestions').ask = async () => {
+    asked++
+    return { answers: [{ id: 'message_session', selected: [answer] }] }
+  }
+  const send = () => m.call('message_session', { to: peer.id, text: 'work', kind: 'task' })
+  await assert.rejects(send(), /Not approved/)
+  assert.equal(m.ctx.agents.get(peer.id), undefined)
+  answer = '允许 30 分钟'
+  assert.equal((await send()).wakeRequested, true)
+  await m.call('message_session', { to: 'a', text: 'ok' }, peer)
+  assert.equal(asked, 2)
+})
+
+test('cold delivery rejects unavailable, archived, replaced or non-main targets without enqueueing', async () => {
+  const m = managed(), controller = m.ctx.get('sessionController')
+  const peer = m.agent('cold')
+  m.cold.set('cold', peer)
+  const send = (to = 'cold') => m.call('message_session', { to, text: 'ping' })
+  await assert.rejects(send('missing'), /not found/)
+  m.archived.push('cold')
+  await assert.rejects(send(), /archived/)
+  m.archived.pop()
+  controller.resolveAgent = async () => ({ error: { code: 'gateway/internal' } })
+  await assert.rejects(send(), /Failed to load/)
+  controller.resolveAgent = async () => ({ agent: m.child })
+  await assert.rejects(send(), /main session/)
+  controller.resolveAgent = async () => ({ agent: m.b })
+  await assert.rejects(send(), /changed/)
+  controller.resolveAgent = async () => { m.peers.push(peer); m.archived.push(peer.id); return { agent: peer } }
+  await assert.rejects(send(), /changed/)
+  assert.equal(peer.inbox.length + m.b.inbox.length + m.child.inbox.length, 0)
+})
+
 test('filters before pagination, restricts cross-workspace details and never wakes on read', async () => {
   const { call, b, ctx } = setup()
   b.session.seq = 1
